@@ -1,13 +1,13 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Sidebar } from './components';
-import { Dashboard, NewModernization, ModernizationRun } from './pages';
+import { Dashboard, Discovery, KnowledgeGraph, NewModernization, ModernizationRun, VsamMigration } from './pages';
 import type { ApplicationResponse, RunResponse } from './api/client';
 import type { IngestSummary } from './api/stages';
 import { isTerminalStage } from './api/stages';
 import * as api from './api/client';
 import { tokens } from './theme/tokens';
 
-type Page = 'dashboard' | 'new' | 'run';
+type Page = 'dashboard' | 'new' | 'run' | 'vsam' | 'discovery' | 'knowledge-graph';
 type HistorySource = 'server' | 'session' | 'auth-required';
 
 /** Runs newest first by creation time (audit FE-13: history was in server
@@ -19,6 +19,7 @@ function newestFirst(runs: RunResponse[]): RunResponse[] {
 export default function App() {
   const [page, setPage] = useState<Page>('dashboard');
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [kgRunId, setKgRunId] = useState<string | null>(null);
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null);
   const [applications, setApplications] = useState<ApplicationResponse[]>([]);
   const [runs, setRuns] = useState<RunResponse[]>([]);
@@ -49,6 +50,13 @@ export default function App() {
         setSelectedAppId(run.application_id);
       }
       setPage('run');
+    } else if (p === 'vsam') {
+      setPage('vsam');
+    } else if (p === 'knowledge-graph') {
+      setKgRunId(id ?? null);
+      setPage('knowledge-graph');
+    } else if (p === 'discovery') {
+      setPage('discovery');
     } else if (p === 'new') {
       setPage('new');
     } else {
@@ -202,12 +210,16 @@ export default function App() {
     workloadId: string;
     description: string;
     zipFile: File;
-    targetRuntime?: string;
+    targetRuntime: string;
   }) => {
+    if (!data.targetRuntime) {
+      setSubmitError('Choose a target runtime before starting a modernization.');
+      return;
+    }
     setCreating(true);
     setSubmitError(null);
     const submitKey = [
-      data.name, data.workloadId, data.targetRuntime ?? '', data.zipFile.name,
+      data.name, data.workloadId, data.targetRuntime, data.zipFile.name,
       data.zipFile.size, data.zipFile.lastModified,
     ].join('|');
     try {
@@ -219,7 +231,7 @@ export default function App() {
           name: data.name,
           workload_id: data.workloadId,
           description: data.description,
-          ...(data.targetRuntime ? { target_runtime: data.targetRuntime } : {}),
+          target_runtime: data.targetRuntime,
         });
         pendingApp.current = { key: submitKey, app };
         setApplications((prev) => [...prev, app]);
@@ -314,6 +326,18 @@ export default function App() {
         )}
         {page === 'new' && (
           <NewModernization onSubmit={handleSubmit} loading={creating} onNavigate={navigate} />
+        )}
+        {page === 'discovery' && (
+          <Discovery onNavigate={navigate} authRequired={historySource === 'auth-required'} />
+        )}
+        {page === 'knowledge-graph' && <KnowledgeGraph runId={kgRunId} onNavigate={navigate} />}
+        {page === 'vsam' && (
+          <VsamMigration
+            applications={applications}
+            initialApplicationId={selectedAppId}
+            onNavigate={navigate}
+            authRequired={historySource === 'auth-required'}
+          />
         )}
         {page === 'run' && selectedRunId && (
           <ModernizationRun

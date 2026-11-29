@@ -64,8 +64,18 @@ class ApplicationCreate(BaseModel):
     )
     # Runtime target for this application.  Validated fail-closed by the
     # service against SUPPORTED_TARGET_RUNTIMES — unknown values are
-    # rejected, never silently defaulted to another target.
-    target_runtime: str = Field(default="spring_boot", min_length=1, max_length=64)
+    # rejected, never silently defaulted to another target.  Required: the user
+    # chooses the runtime; a request without one is a 422, not a Spring Boot app.
+    target_runtime: str = Field(min_length=1, max_length=64)
+
+
+class RuntimeTargetResponse(BaseModel):
+    """One row of the runtime-target registry (``GET /runtimes``)."""
+
+    key: str
+    label: str
+    certified: bool
+    note: str
 
 
 class ApplicationResponse(BaseModel):
@@ -75,7 +85,7 @@ class ApplicationResponse(BaseModel):
     description: str
     workload_id: str
     java_entrypoint: str
-    target_runtime: str = "spring_boot"
+    target_runtime: str
     cobol_source_path: str | None = None
     java_candidate_path: str | None = None
     generated_app_path: str | None = None
@@ -178,6 +188,8 @@ class ModernizeResponse(BaseModel):
     run_id: str
     application_id: str
     stage: RunStage
+    #: Discovery readiness the run was started under (``NOT_SUPPORTED`` lists what the product cannot handle).
+    readiness: dict | None = None
 
 
 class ModernizeOptions(BaseModel):
@@ -243,6 +255,12 @@ class VerdictResponse(BaseModel):
 # Ingestion
 # ---------------------------------------------------------------------------
 
+class GitIngestRequest(BaseModel):
+    """A remote Git source for an application: https only, optionally one ref (resolved to and pinned at a commit)."""
+    url: str = Field(min_length=8, max_length=2048)
+    ref: str | None = Field(default=None, max_length=256)
+
+
 class IngestResponse(BaseModel):
     """Response after ingestion + discovery."""
     application_id: str
@@ -252,6 +270,8 @@ class IngestResponse(BaseModel):
     discovery: dict
     detected_name: str = ""
     top_level_entries: list[str] = Field(default_factory=list)
+    #: Estate discovery readiness of the uploaded source (compiler check, unresolved items, unsupported features).
+    readiness: dict | None = None
 
 
 class DiscoveryResponse(BaseModel):
@@ -263,9 +283,37 @@ class DiscoveryResponse(BaseModel):
     file_dependencies: list[dict]
     call_dependencies: list[dict]
     dependency_edges: list[dict]
+    dd_bindings: list[dict] = Field(default_factory=list)
+    dataset_catalog: list[dict] = Field(default_factory=list)
+    dataset_flows: list[dict] = Field(default_factory=list)
     source_file_count: int
     total_size_bytes: int
     discovery_success: bool = True
+    discovery_errors: list[dict] = Field(default_factory=list)
+    #: The checkpoint and Application Blueprint (``GET /applications/{id}/blueprint``) this application's source is pinned to; the
+    #: blueprint is the authoritative estate description, this response its compatibility projection. Empty when never pinned.
+    checkpoint_id: str = ""
+    blueprint_id: str = ""
+
+
+class EstateResponse(BaseModel):
+    """Read-only estate graph of an application: nodes, edges with proof states, and a summary."""
+    application_id: str
+    summary: dict
+    nodes: list[dict]
+    edges: list[dict]
+    discovery_errors: list[dict] = Field(default_factory=list)
+
+
+class DecompositionResponse(BaseModel):
+    """A proposed split of the application into services, for review; nothing is generated from it."""
+    application_id: str
+    review_required: bool
+    service_count: int
+    services: list[dict]
+    couplings: list[dict]
+    unassigned: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
     discovery_errors: list[dict] = Field(default_factory=list)
 
 
@@ -312,7 +360,7 @@ class IntegratedProofResult(BaseModel):
     FILE paths, plus a JCL job stream, joined into a single auditable result:
 
         JCL -> MAIN -> COPYBOOK TAXREC + CALL CALC + LINE SEQUENTIAL FILE
-             -> UniversalModernizationPipeline (phases 1-5)
+             -> engine.modernization.pipeline.UniversalModernizationPipeline (phases 1-5)
              -> VerticalSlicePipeline          (phases 6-11)
              -> dependency ledger -> central status
 

@@ -17,6 +17,28 @@ from engine.transformation.java_ir import JavaBasicType
 _JAVA_LITERAL_SUFFIX_RE = re.compile(r"^[+-]?\d+[Ll]$")
 
 
+
+def _wrapped_in_one_pair(text: str) -> bool:
+    """True when the first ``(`` of ``text`` is closed by its last character (``(a) || (b)`` is not wrapped)."""
+    if not (text.startswith("(") and text.endswith(")")):
+        return False
+    depth = 0
+    quote = ""
+    for index, char in enumerate(text):
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index == len(text) - 1
+    return False
+
+
 class JavaSourceRenderer:
     """Renders Java IR statements and expressions to Java source text."""
 
@@ -79,7 +101,7 @@ class JavaSourceRenderer:
         from engine.transformation.java_ir import (
             JavaAssignment, JavaMethodCallStatement, JavaReturn,
             JavaComment, JavaIf, JavaBlock, JavaWhile, JavaDoWhile,
-            JavaFor, JavaThrow, JavaLocalVarDecl,
+            JavaFor, JavaThrow, JavaLocalVarDecl, JavaBreak,
         )
         if isinstance(stmt, JavaAssignment):
             expr_str = self._expr_to_string(stmt.expression)
@@ -99,13 +121,15 @@ class JavaSourceRenderer:
             return "return;"
         if isinstance(stmt, JavaComment):
             return f"// {stmt.text}"
+        if isinstance(stmt, JavaBreak):
+            return "break;"
         if self.render_throw and isinstance(stmt, JavaThrow):
             if stmt.message:
                 return f'throw new {stmt.exception_class}("{stmt.message}");'
             return f"throw new {stmt.exception_class}();"
         if isinstance(stmt, JavaIf):
             cond = self._expr_to_string(stmt.condition)
-            if self.strip_if_condition_parens and cond.startswith("(") and cond.endswith(")"):
+            if self.strip_if_condition_parens and _wrapped_in_one_pair(cond):
                 cond = cond[1:-1]
             lines = [f"if ({cond}) {{"]
             lines.extend(self._nested(stmt.then_body))
@@ -206,6 +230,10 @@ class JavaSourceRenderer:
             if self.spaced_cast:
                 return f"({expr.target_type.to_source()}) {inner}"
             return f"({expr.target_type.to_source()})({inner})"
+        if isinstance(expr, JavaBinaryOp) and expr.operator == "**":
+            raise ValueError(
+                "UNSUPPORTED_COBOL_EXPRESSION: exponentiation (**) is certified only as an arithmetic receiver's "
+                "expression (COMPUTE / ADD / ... over integer exponents), not in this position")
         if isinstance(expr, JavaBinaryOp):
             left = self._expr_to_string(expr.left)
             right = self._expr_to_string(expr.right)

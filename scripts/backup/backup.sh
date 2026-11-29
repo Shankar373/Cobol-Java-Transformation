@@ -29,7 +29,7 @@ chmod 700 "$DEST"
 # path before mounting. On a native Linux host wslpath is unavailable and
 # the path is already a valid host path.
 host_path() { # host_path <path>
-  if command -v wslpath >/dev/null 2>&1; then
+  if command -v wslpath >/dev/null 2>&1 && [[ "$1" == /mnt/[a-z]/* ]]; then
     wslpath -w "$1"
   else
     echo "$1"
@@ -54,7 +54,7 @@ fi
 docker run --rm \
   -v systemaops-control-plane-data:/data:ro \
   -v "$DEST_HOST:/out" \
-  python:3.11-slim-bookworm@sha256:0a310eeecf4e1f5a0743f9a6520c90c88d089c903ca5fd283f501e3a805f5f89 \
+  python:3.11-slim-bookworm@sha256:a83ba18aef0f865b1a4a611c2cf460fe446f2795673bbb9fe43be570439e3b39 \
   python3 -c "import sqlite3; src=sqlite3.connect('file:/data/control-plane.db?mode=ro', uri=True); dst=sqlite3.connect('/out/control-plane.db'); src.backup(dst); dst.close(); src.close()"
 
 # 2. Workspaces (uploaded COBOL, generated Java apps, per-app files).
@@ -64,8 +64,15 @@ docker run --rm \
   alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc tar -czf /out/workspaces.tar.gz -C /work .
 
 # 3. Release identity: what code produced this data.
-docker image inspect systemaops-api:production > "$DEST/api-image.json" 2>/dev/null || echo '{"warning":"api image tag not found"}' > "$DEST/api-image.json"
-cp test-artifacts/docker-image-provenance.production.json "$DEST/" 2>/dev/null || true
+# The deployed tag: IMAGE_TAG from the environment, else from the env file, else "production". Releases are tagged
+# uniquely (docs/deployment/PRODUCTION.md), so a hard-coded :production recorded "api image tag not found" for them.
+TAG="${IMAGE_TAG:-}"
+if [ -z "$TAG" ] && [ -f "${ENV_FILE:-.env.production}" ]; then
+  TAG="$(sed -n 's/^IMAGE_TAG=//p' "${ENV_FILE:-.env.production}" | tail -n 1 | tr -d '\r')"
+fi
+TAG="${TAG:-production}"
+docker image inspect "systemaops-api:${TAG}" > "$DEST/api-image.json" 2>/dev/null || echo '{"warning":"api image tag not found"}' > "$DEST/api-image.json"
+cp "test-artifacts/docker-image-provenance.${TAG}.json" "$DEST/" 2>/dev/null || true
 echo "$STAMP" > "$DEST/STAMP.txt"
 
 # 4. Verify the backup is *restorable*, not merely present: a gzip of an
@@ -76,7 +83,7 @@ echo "$STAMP" > "$DEST/STAMP.txt"
 docker run --rm \
   -v "$DEST_HOST:/backup:ro" \
   -v "$(host_path "$PWD/scripts/backup"):/scripts:ro" \
-  python:3.11-slim-bookworm@sha256:0a310eeecf4e1f5a0743f9a6520c90c88d089c903ca5fd283f501e3a805f5f89 \
+  python:3.11-slim-bookworm@sha256:a83ba18aef0f865b1a4a611c2cf460fe446f2795673bbb9fe43be570439e3b39 \
   python3 /scripts/verify_backup.py /backup
 
 echo "OK: backup written to $DEST"

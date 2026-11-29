@@ -91,9 +91,13 @@ VSAM_PROGRAM = HEADER.format(pid="VSAMDEMO") + (
     "       01  WS-STATUS PIC XX.\n"
     "       PROCEDURE DIVISION.\n"
     "           OPEN I-O VSAM-FILE.\n"
+    "           READ VSAM-FILE NEXT.\n"
     "           CLOSE VSAM-FILE.\n"
     "           STOP RUN.\n"
 )
+
+# the same program without browsing is inside the certified alternate-key subset (roadmap unit 30)
+VSAM_PROGRAM_RANDOM = VSAM_PROGRAM.replace("           READ VSAM-FILE NEXT.\n", "")
 
 RELATIVE_PROGRAM = HEADER.format(pid="RELDEMO") + (
     "       ENVIRONMENT DIVISION.\n"
@@ -170,11 +174,14 @@ class TestSourceScanDetection:
             assert key not in found, (key, sorted(found))
 
     def test_comment_and_string_literal_text_never_detect(self) -> None:
+        # Fixed-format comment indicator in column 7: columns 1-6 are the
+        # ignored sequence area, so a ``*`` there belongs to a statement's text,
+        # not to a comment (the unified reader classifies this file as fixed).
         masked = (
             "       PROCEDURE DIVISION.\n"
-            "     *    RELEASE WS-COMMENT.\n"
+            "      *   RELEASE WS-COMMENT.\n"
             "           DISPLAY \"RELEASE WS-STRING\".\n"
-            "     *>   IDCAMS COPY STEP.\n"
+            "      *>  IDCAMS COPY STEP.\n"
             "           STOP RUN.\n"
         )
         found = scan_constructs(masked)
@@ -249,11 +256,15 @@ class TestCapabilityVerdicts:
     def test_vsam_program_verdict_names_the_constructs(self, tmp_path) -> None:
         program = _program_component(tmp_path, VSAM_PROGRAM, "VSAMDEMO")
         assert program.level is CapabilityLevel.UNSUPPORTED, program
-        # ALTERNATE RECORD KEY is the real blocker: it has no lowering, so the
+        # READ NEXT on one alternate key is outside the single certified shape (two alternate keys, one duplicate), so the
         # program must not inherit the certified indexed subset's SUPPORTED.
         assert "RECORD KEY" in program.reason, program.reason
         assert "ALTERNATE RECORD KEY" in program.reason, program.reason
-        assert "no alternate-index lowering" in program.reason, program.reason
+        assert "browsing is certified only with exactly two alternate keys" in program.reason, program.reason
+
+    def test_alternate_key_random_access_program_is_supported(self, tmp_path) -> None:
+        program = _program_component(tmp_path, VSAM_PROGRAM_RANDOM, "VSAMDEMO")
+        assert program.level is CapabilityLevel.SUPPORTED, program
 
     def test_relative_program_without_certified_access_mode_fails_closed(
         self, tmp_path

@@ -28,13 +28,28 @@ import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+from engine.transformation.binary_record import certified_binary_record
+from engine.transformation.intrinsic import FUNCTION_OPERAND, parse_function
+from engine.transformation.next_sentence import rewrite_next_sentence
+from engine.transformation.parse_trace import (
+    DeclarationFrame,
+    LogicalLine,
+    ParseTrace,
+    StatementFrame,
+)
+from engine.transformation.qualified_names import resolve_qualified_names_detailed
+from engine.transformation.refmod import REFMOD_ANYWHERE, split_outside_parentheses
 from engine.transformation.control_flow import (
     RUN_UNIT_TERMINATORS,
     fall_through_chain,
+    goto_plan_reasons,
+    has_goto,
     performed_paragraphs,
     walk_statements,
 )
 from engine.transformation.diagnostics import DiagnosticCode, DiagnosticCollector
+from engine.transformation.file_ownership import RecordOwnership, record_ownership
+from engine.transformation.exec_sql import find_includes as find_sql_includes
 from engine.transformation.group_storage import (
     file_record_groups,
     group_move_problem,
@@ -44,13 +59,17 @@ from engine.transformation.group_storage import (
     uncertified_file_records,
 )
 from engine.transformation.figurative import parse_figurative_constant
+from engine.transformation.numeric_edited import (
+    UnsupportedEditedPicture,
+    parse_numeric_edited,
+)
 from engine.transformation.redefines import build_redefines_plan, write_targets
 from engine.transformation.semantic_capability import canonical_usage
 from engine.transformation.sign_conditions import rewrite_sign_conditions
 from engine.transformation.source_format import (
     code_mentions,
-    compiler_visible_text,
-    detect_source_format,
+    positioned_lines,
+    program_text,
     reference_format_errors,
     unquote_literal,
 )
@@ -71,6 +90,13 @@ from engine.transformation.ir import (
     Expression,
     InitializeStatement,
     AcceptStatement,
+    InspectStatement,
+    ExecSqlStatement,
+    SortStatement,
+    SetIndexStatement,
+    SearchStatement,
+    SearchWhen,
+    ExitPerformStatement,
     FileAccessMode,
     FieldReference,
     FileDefinition,
@@ -129,6 +155,7 @@ _STATEMENT_WORDS = frozenset({
     "UNSTRING", "WITH", "WRITE",
 })
 
+_LONE_CR = re.compile(r"\r(?!\n)")
 _DATA_REFERENCE = re.compile(r"[A-Z0-9][\w-]*(?:\s*\([^()]*\))?", re.IGNORECASE)
 
 
@@ -177,16 +204,6 @@ def _operand_tokens(stmt) -> set[str]:
     return tokens
 
 
-def _walk_statements(statements):
-    """Yield every statement in a body, recursing into all nested bodies."""
-    for stmt in statements:
-        yield stmt
-        for value in getattr(stmt, "__dict__", {}).values():
-            if isinstance(value, (tuple, list)):
-                nested = [v for v in value if hasattr(v, "__dataclass_fields__")]
-                if nested:
-                    yield from _walk_statements(nested)
-
 
 # A statement's own closing delimiter (or a stand-alone paragraph/section
 # terminator).  These are structure, not constructs: recognising them keeps a
@@ -219,7 +236,7 @@ _STATEMENT_LEADING_VERBS: tuple[str, ...] = (
     "MOVE", "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "COMPUTE",
     "CALL", "EVALUATE", "PERFORM", "UNSTRING", "STRING", "DISPLAY",
     "SET", "INITIALIZE", "INSPECT", "SEARCH", "IF", "STOP", "EXIT",
-    "GOBACK", "GO", "GOTO", "ACCEPT", "SORT", "MERGE", "ALTER",
+    "GOBACK", "GO", "GOTO", "ACCEPT", "SORT", "MERGE", "ALTER", "CONTINUE",
 )
 
 # A line that can never be STRING continuation text: it begins a
@@ -317,6 +334,42 @@ _re_intrinsic = re.compile(
 )
 
 
+_STACK_SEPARATOR = "\x00WHEN\x00"
+
+
+def _is_other(spec: str) -> bool:
+    """A WHEN OTHER (or all-ANY) arm, also when stacked with other WHENs: the arm then matches everything."""
+    return any(
+        piece.strip().upper() == "OTHER" or all(part.upper() == "ANY" for part in _split_also(piece))
+        for piece in spec.split(_STACK_SEPARATOR)
+    )
+
+
+def _split_also(text: str) -> list[str]:
+    """``a ALSO b`` split at ALSO outside parentheses and quotes."""
+    parts: list[str] = []
+    depth = 0
+    quote = ""
+    current: list[str] = []
+    words = re.split(r"(\s+)", text.strip())
+    for word in words:
+        if not quote:
+            depth += word.count("(") - word.count(")")
+        for char in word:
+            if quote:
+                if char == quote:
+                    quote = ""
+            elif char in "'\"":
+                quote = char
+        if word.upper() == "ALSO" and depth <= 0 and not quote:
+            parts.append("".join(current).strip())
+            current = []
+        else:
+            current.append(word)
+    parts.append("".join(current).strip())
+    return parts
+
+
 def _split_statements_on_dashes(text: str) -> list[str]:
     """Split inline statement text on the separators between COBOL statements.
 
@@ -326,7 +379,12 @@ def _split_statements_on_dashes(text: str) -> list[str]:
     separating ``DISPLAY "A" MOVE X TO Y``.
     """
     masked = CobolParser._mask_quoted(text)
-    matches = list(_re_inline_statement.finditer(masked))
+    # ``EXIT PERFORM`` is one statement: the PERFORM after EXIT is not a new verb
+    matches = [
+        m for m in _re_inline_statement.finditer(masked)
+        if not (m.group(0).upper() == "PERFORM"
+                and re.search(r"(?<![\w-])EXIT\s+$", masked[: m.start()], re.IGNORECASE))
+    ]
     if not matches:
         return [text]
 
@@ -379,6 +437,55 @@ _re_inline_statement = re.compile(
     r"(?<![\w-])(?:" + "|".join(_STATEMENT_LEADING_VERBS) + r")(?![\w-])",
     re.IGNORECASE,
 )
+
+
+# Verbs and clause words that decide which statement a reference modification belongs to
+_REFMOD_VERBS = re.compile(
+    r"(?<![\w-])(MOVE|DISPLAY|IF|WHEN|UNTIL|EVALUATE|ELSE|AND|OR|NOT|ADD|SUBTRACT|MULTIPLY|DIVIDE|COMPUTE|STRING|"
+    r"UNSTRING|INSPECT|CALL|SET|SEARCH|ACCEPT|INITIALIZE|READ|WRITE|REWRITE|DELETE|START|OPEN|CLOSE|PERFORM|GO|STOP|"
+    r"SORT|MERGE|RETURN|RELEASE|EXEC|VARYING|FROM|BY|GIVING|INTO|USING|REPLACING|TALLYING|DELIMITED|POINTER|WITH|"
+    r"DEPENDING|CONVERTING|REMAINDER|ROUNDED|OF|IN)(?![\w-])")
+_REFMOD_CERTIFIED_VERBS = frozenset({"MOVE", "DISPLAY", "IF", "WHEN", "UNTIL", "EVALUATE", "ELSE", "AND", "OR", "NOT"})
+
+
+_CONTINUATION_TOKEN = re.compile(r"\*\*|[*/+\-]|[()]|[A-Za-z0-9][\w.-]*")
+
+
+def _reads_as_operator_continuation(line: str) -> bool:
+    """A line that starts with ``*`` and reads as ``operator operand [operator operand]...`` (an arithmetic fragment),
+    not as comment text (comment words follow one another without an operator between them)."""
+    text = line.strip().rstrip(".").strip()
+    tokens = _CONTINUATION_TOKEN.findall(text)
+    if not tokens or "".join(tokens) != re.sub(r"\s+", "", text):
+        return False
+    operators = {"**", "*", "/", "+", "-"}
+    position: int | None = 0
+
+    def atom(index: int) -> int | None:
+        if index >= len(tokens):
+            return None
+        if tokens[index] == "(":
+            index += 1
+            end = expression(index)
+            if end is None or end >= len(tokens) or tokens[end] != ")":
+                return None
+            return end + 1
+        if tokens[index] in operators or tokens[index] in "()":
+            return None
+        return index + 1
+
+    def expression(start: int) -> int | None:
+        index = atom(start)
+        while index is not None and index < len(tokens) and tokens[index] in operators:
+            index = atom(index + 1)
+        return index
+
+    # the line starts with the operator that continues the statement
+    if tokens[0] not in operators:
+        return False
+    while position is not None and position < len(tokens) and tokens[position] in operators:
+        position = atom(position + 1)
+    return position == len(tokens)
 
 
 def _is_paragraph_name(name: str) -> bool:
@@ -485,7 +592,56 @@ class CobolParser:
     def __init__(self, diagnostics: DiagnosticCollector | None = None) -> None:
         self._diagnostics = diagnostics or DiagnosticCollector()
         self._unsupported_statements: list[str] = []
-        self._record_owner: dict[str, str] = {}
+        # Record ownership (record -> owning FD, records declared under several FDs, each FD's buffer record): a FILE
+        # SECTION fact computed once by ``file_ownership.record_ownership``, never a naming convention.
+        self._ownership: RecordOwnership = RecordOwnership()
+        self._line_map: tuple[int, ...] = ()
+        self._code_lines: tuple[str, ...] = ()
+        self._reset_trace()
+
+    def _reset_trace(self) -> None:
+        # Layer 5 P1: positions kept beside the IR (see parse_trace).  Nothing here feeds the IR.
+        self._trace_main: list[str] | None = None
+        self._trace_stack: list[int] = []
+        self._trace_statements: list[StatementFrame] = []
+        self._trace_decls: list[DeclarationFrame] = []
+        self._trace_paragraphs: list[tuple[str, int]] = []
+        self._trace_programs: list[tuple[str, str, int]] = []
+        self._trace_entry_notes: list[tuple[str, str, int]] = []
+        self._trace_renames: list[tuple[str, str, tuple[str, ...]]] = []
+        self._trace_lines: tuple[LogicalLine, ...] = ()
+        self._replaced_physical: set[int] = set()
+
+    @property
+    def last_trace(self) -> ParseTrace:
+        """Positions of the most recent ``parse``: logical lines, statement frames, declaration frames."""
+        return ParseTrace(
+            lines=self._trace_lines, statements=tuple(self._trace_statements),
+            declarations=tuple(self._trace_decls), paragraphs=tuple(self._trace_paragraphs),
+            programs=tuple(self._trace_programs), entry_notes=tuple(self._trace_entry_notes),
+            renames=tuple(self._trace_renames), code=self._code_lines)
+
+    def parse_traced(self, source: str) -> tuple[CobolProgram, ParseTrace]:
+        """``parse`` plus the :class:`ParseTrace` of the same parse (the IR is exactly ``parse``'s)."""
+        program = self.parse(source)
+        return program, self.last_trace
+
+    @property
+    def last_line_map(self) -> tuple[int, ...]:
+        """Physical source line (1-based) of each parsed code line of the most recent ``parse``.
+
+        ``last_line_map[i]`` is the physical line where the i-th logical code line the statement
+        parser read begins (a fixed-format continuation maps to the line it continues; a header
+        joined from several lines maps to its first).  Empty when a text-rewriting pass changed the
+        number of lines in a way that cannot be mapped back (never a guessed map).  It is kept beside
+        the IR, not inside it: the frozen IR dataclasses (and so generation output) are unchanged.
+        """
+        return self._line_map
+
+    @property
+    def last_code_lines(self) -> tuple[str, ...]:
+        """The logical code lines the statement parser read in the most recent ``parse`` (see ``last_line_map``)."""
+        return self._code_lines
 
     @property
     def diagnostics(self) -> DiagnosticCollector:
@@ -527,10 +683,20 @@ class CobolParser:
             location=name,
         )
 
-    def _apply_replace_directives(self, lines: list[str]) -> list[str]:
+    def _logical_line(self, number: int, last: int, meta: dict[int, tuple[int, str]]) -> LogicalLine:
+        """The position record of one logical line: where it starts and why that might not be exact."""
+        column, note = meta.get(number, (0, ""))
+        if number in self._replaced_physical and not note:
+            note = "SPAN_REWRITTEN_REPLACE"
+        return LogicalLine(line=number, column=column, end_line=last, note=note)
+
+    def _apply_replace_directives(
+        self, lines: list[str], numbers: list[int]
+    ) -> tuple[list[str], list[int]]:
         """Apply REPLACE compiler directives as a source preprocessor.
 
-        Returns a new list of source lines with substitutions applied.
+        Returns a new list of source lines with substitutions applied, with the
+        physical line number (``numbers``) of each surviving line.
         REPLACE OFF ends the current replacement scope.
 
         Audit 2026-11-03 (T6): substitution is the copybook REPLACING
@@ -542,8 +708,9 @@ class CobolParser:
         from engine.transformation.copybook_model import _apply_replacing
 
         result: list[str] = []
+        kept: list[int] = []
         active: list[tuple[str, str]] = []  # (old, new) pairs
-        for line in lines:
+        for line, number in zip(lines, numbers):
             stripped = line.strip()
             upper = stripped.upper()
             if upper.startswith("REPLACE "):
@@ -560,11 +727,16 @@ class CobolParser:
                         location="REPLACE",
                     )
                     result.append(line)
+                    kept.append(number)
                     continue
                 active = list(pairs)
                 continue
-            result.append(_apply_replacing(line, tuple(active)) if active else line)
-        return result
+            rewritten = _apply_replacing(line, tuple(active)) if active else line
+            if rewritten != line:
+                self._replaced_physical.add(number)
+            result.append(rewritten)
+            kept.append(number)
+        return result, kept
 
     def _parse_replace_pairs(self, text: str) -> list[tuple[str, str]] | None:
         """Parse ``==old== BY ==new==`` pairs separated by commas.
@@ -594,25 +766,78 @@ class CobolParser:
         # only THIS parse.
         self._diagnostics.clear()
         self._unsupported_statements = []
-        self._record_owner = {}
+        self._ownership = RecordOwnership()
+        self._line_map = ()
+        self._code_lines = ()
+        self._reset_trace()
+        # Line terminators are LF or CRLF.  A lone CR splits no line in the one reader, so its text would be silently
+        # read as one very long line (no statement, no diagnostic): refuse it by name instead of guessing.
+        if _LONE_CR.search(source):
+            self._diagnostics.warning(
+                DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                "Source cannot be read faithfully: LINE_TERMINATOR_LONE_CR_UNSUPPORTED "
+                "(a carriage return not followed by a line feed)",
+                location="source input",
+            )
         # Text that cannot be read faithfully (a continuation line that
         # continues nothing or resumes an open literal without a quote; a
         # literal holding both quote characters) is refused: never guess.
         for problem in reference_format_errors(source):
+            if "REFERENCE_FORMAT_VARIABLE_UNSUPPORTED" in problem:
+                continue
             self._diagnostics.warning(
                 DiagnosticCode.UNSUPPORTED_CONSTRUCT,
                 f"Source cannot be read faithfully: {problem}",
                 location=problem.split(":", 1)[0],
             )
+        # Pre-parse refusals (layer 4, criterion 6): constructs the engine
+        # never supports are refused by name before any statement is parsed,
+        # so ``has_errors`` fails closed and no ``UNKNOWN`` Java type is emitted.
+        # Only live program text counts (comments, debug and dead-branch lines are never compiled), and a COBOL word
+        # continues across hyphens: ``OBJECT-COMPUTER`` is the standard paragraph, not the OO ``OBJECT`` word.
+        masked = self._mask_quoted(program_text(source))
+        if re.search(r"(?<![\w-])(?:CLASS-ID|INTERFACE-ID|METHOD-ID|FACTORY|OBJECT)(?![\w-])", masked, re.IGNORECASE):
+            self._diagnostics.error(
+                DiagnosticCode.OO_COBOL_UNSUPPORTED,
+                "OO_COBOL_UNSUPPORTED: object-oriented COBOL (CLASS-ID/INTERFACE-ID/METHOD-ID/FACTORY/OBJECT) "
+                "is not supported by the generator",
+            )
+        if re.search(r"(?<![\w-])SCREEN\s+SECTION(?![\w-])", masked, re.IGNORECASE):
+            self._diagnostics.error(
+                DiagnosticCode.SCREEN_SECTION_UNSUPPORTED,
+                "SCREEN_SECTION_UNSUPPORTED: SCREEN SECTION is not supported by the generator",
+            )
+        for problem in reference_format_errors(source):
+            if "REFERENCE_FORMAT_VARIABLE_UNSUPPORTED" in problem:
+                self._diagnostics.error(
+                    DiagnosticCode.REFERENCE_FORMAT_VARIABLE_UNSUPPORTED,
+                    f"REFERENCE_FORMAT_VARIABLE_UNSUPPORTED: {problem}",
+                    location=problem.split(":", 1)[0],
+                )
+        from enterprise.discovery.cobol_text import read_source as _read_source
+        _read = _read_source(source)
+        if _read.conditional == "unevaluated":
+            self._diagnostics.error(
+                DiagnosticCode.CONDITIONAL_COMPILATION_UNEVALUATED,
+                f"CONDITIONAL_COMPILATION_UNEVALUATED: conditional compilation directive outside the "
+                f"evaluated >>DEFINE/>>IF subset at line {_read.conditional_line}: both branches kept",
+                location=str(_read.conditional_line),
+            )
         # Fixed format: the compiler never sees columns 73+, so neither may we.
-        lines = compiler_visible_text(source).split("\n")
-        fixed_format = detect_source_format(source) == "fixed"
+        positioned = positioned_lines(source)
         debugging_mode = re.search(
             r"WITH\s+DEBUGGING\s+MODE", self._mask_quoted(source), re.IGNORECASE
         ) is not None
         # Remove comments and empty lines
-        code_lines = []
-        for line in lines:
+        code_lines: list[str] = []
+        code_numbers: list[int] = []
+        # physical line -> (column of the first character, SPAN note) of the code line it carries
+        line_meta: dict[int, tuple[int, str]] = {}
+        for positioned_line in positioned:
+            line = positioned_line.text
+            # The indicator area belongs to a *fixed* segment: the format is the line's own
+            # (mixed files switch mid-file), never the file's start format.
+            fixed_format = positioned_line.format != "free"
             if fixed_format and len(line) > 6 and re.fullmatch(r"[\d ]{6}", line[:6]):
                 # Column 7 is the indicator area in fixed format whatever
                 # columns 1-6 hold (usually spaces, not digits): ``*`` and
@@ -633,6 +858,7 @@ class CobolParser:
                         )
                     continue
             cleaned = _strip_area_prefix(line)
+            lead = len(line) - len(cleaned)
             # Inline comment: ``*>`` outside a literal ends the line's code
             # (GnuCOBOL 3.x, both formats; audit T11).
             marker = self._mask_quoted(cleaned).find("*>")
@@ -647,28 +873,63 @@ class CobolParser:
                 indicator = area_match.group(2)
                 if indicator in ("*", "/"):
                     continue  # comment line (column 7 is * or /)
-                cleaned = area_match.group(3).lstrip()
+                body = area_match.group(3)
+                cleaned = body.lstrip()
+                lead += 7 + len(body) - len(cleaned)
+            if cleaned.startswith("*") and code_lines and not code_lines[-1].rstrip().endswith("."):
+                if _reads_as_operator_continuation(cleaned):
+                    # ``** (E + 1)`` after an unfinished statement is a comment or the rest of the statement and the
+                    # text cannot tell which; dropping it would silently compute another value, so fail closed.
+                    self._diagnostics.warning(
+                        DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                        f"A line beginning with '*' ({cleaned[:40]}) follows an unfinished statement: it is a comment "
+                        "or an operator continuation and the parser cannot tell which (put the operator at the end of "
+                        "the previous line)",
+                        location=cleaned[:40],
+                    )
             if cleaned and not cleaned.startswith("*"):
                 code_lines.append(cleaned)
+                code_numbers.append(positioned_line.line)
+                line_meta[positioned_line.line] = (
+                    positioned_line.span_at(lead).column,
+                    "SPAN_COLUMN_TAB" if "\t" in positioned_line.source_text[:lead] else "")
 
         # REPLACE compiler directive: text substitution preprocessor.
         # ``REPLACE ==old== BY ==new==.`` applies the substitution to all
         # subsequent source lines until ``REPLACE OFF.``.  Multiple pairs are
         # separated by commas.  Only pseudo-text (==...==) operands are
         # supported; bare-word operands fail closed with a diagnostic.
-        code_lines = self._apply_replace_directives(code_lines)
+        code_lines, code_numbers = self._apply_replace_directives(code_lines, code_numbers)
+        parallel = len(code_lines) == len(code_numbers)
+        code_lines, qualification_problems, origin, renames = resolve_qualified_names_detailed(code_lines)
+        self._trace_renames = [(unique, name, ancestors) for unique, name, ancestors, _line in renames]
+        if parallel:
+            # a wrapped qualifier / CORRESPONDING expansion changed the line count: every output line keeps the
+            # physical line of the input line it derives from, so the map survives (never a guessed one)
+            code_numbers = [code_numbers[index] for index in origin]
+        mapped = parallel and len(code_lines) == len(code_numbers)
+        code_lines, next_sentence_problems = rewrite_next_sentence(code_lines)
+        mapped = mapped and len(code_lines) == len(code_numbers)
+        for problem in next_sentence_problems:
+            self._diagnostics.warning(DiagnosticCode.UNSUPPORTED_CONSTRUCT, problem, location="NEXT SENTENCE")
+        for problem in qualification_problems:
+            self._diagnostics.warning(DiagnosticCode.UNSUPPORTED_CONSTRUCT, problem, location="OF/IN")
 
         # Parse divisions
         # These clauses continue an operation header; they are not new
         # statements. Both structured parsing and semantic extraction need
         # the same logical header (without rewriting the original source).
         logical_lines = []
-        for line in code_lines:
+        logical_numbers: list[int] = []
+        logical_last: list[int] = []
+        for index, line in enumerate(code_lines):
             if logical_lines and line.strip() == ".":
                 # A separator period on its own line ends the sentence exactly
                 # as if written at the end of the previous line.
                 if not logical_lines[-1].rstrip().endswith("."):
                     logical_lines[-1] = logical_lines[-1].rstrip() + "."
+                if mapped:
+                    logical_last[-1] = code_numbers[index]
                 continue
             if logical_lines and (
                 re.match(r"^(MOVE|ADD)\b", logical_lines[-1], re.IGNORECASE)
@@ -688,9 +949,20 @@ class CobolParser:
                 )
             ):
                 logical_lines[-1] += " " + line
+                if mapped:
+                    logical_last[-1] = code_numbers[index]
             else:
                 logical_lines.append(line)
+                if mapped:
+                    logical_numbers.append(code_numbers[index])
+                    logical_last.append(code_numbers[index])
         code_lines = logical_lines
+        self._line_map = tuple(logical_numbers) if mapped else ()
+        self._code_lines = tuple(logical_lines)
+        self._trace_main = logical_lines
+        self._trace_lines = tuple(
+            self._logical_line(number, last, line_meta)
+            for number, last in zip(logical_numbers, logical_last)) if mapped else ()
         # Recognised-but-unimplemented constructs must never vanish silently:
         # LOCAL-STORAGE SECTION and the REPLACE compiler directive change what
         # the program does, so the parser names them explicitly the moment it
@@ -699,17 +971,16 @@ class CobolParser:
         self._validate_division_order(code_lines)
         record_sequential = self._record_sequential_files(code_lines)
         program_id = self._parse_program_id(code_lines)
+        self._trace_programs = self._program_markers(code_lines)
         file_defs = self._parse_file_control(code_lines)
         file_section = self._parse_file_section(code_lines)
-        # WRITE names a record, not a file.  Resolve record -> owning FD while
-        # parsing PROCEDURE DIVISION so the statement carries the real file
-        # name instead of a "-REC" -> "-FILE" naming guess.
-        self._record_owner = {
-            fd.record_name: fd.name
-            for fd in file_section
-            if fd.record_name and fd.name
-        }
+        # WRITE and REWRITE name a record, not a file.  Resolve record ->
+        # owning FD from the FILE SECTION (every 01 of every FD) while
+        # parsing PROCEDURE DIVISION.  A record that no FD declares, or that
+        # more than one FD declares, has no provable owner and is refused.
+        self._ownership = record_ownership(file_section)
         working_storage = self._parse_working_storage(code_lines)
+        working_storage = self._with_sqlca_fields(code_lines, working_storage)
         linkage_section = self._parse_linkage_section(code_lines)
         using_parameters = self._parse_procedure_using(code_lines)
         paragraphs = self._parse_procedure_division(code_lines)
@@ -749,6 +1020,8 @@ class CobolParser:
                     file_status_field=fd.file_status_field,
                     record_contains=fd.record_contains,
                     block_contains=fd.block_contains,
+                    assign_kind=fd.assign_kind,
+                    is_sort_file=fsd.is_sort_file,
                 ))
             else:
                 merged_files.append(fd)
@@ -785,12 +1058,16 @@ class CobolParser:
             report_header=report_header,
             linkage_section=tuple(linkage_section),
             using_parameters=tuple(using_parameters),
+            sql_includes=find_sql_includes(code_lines),
         )
 
         # Validate that input contains a recognizable COBOL structure
         self._validate_program_structure(program, source)
         self._validate_redefines(program)
+        self._validate_numeric_edited_uses(program)
         self._validate_control_flow(program)
+        self._validate_alternate_keys(program)
+        self._validate_exit_perform(program)
         self._validate_group_references(program)
         self._validate_record_sequential(program, code_lines)
         self._validate_unique_data_names(program)
@@ -832,7 +1109,7 @@ class CobolParser:
             return record_problems[hit[0]] if hit else None
 
         for para in program.paragraphs:
-            for stmt in _walk_statements(para.statements):
+            for stmt in walk_statements(para.statements):
                 problems: list[tuple[str, str]] = []
                 if isinstance(stmt, MoveStatement):
                     for target in stmt.targets or (stmt.target,):
@@ -918,6 +1195,47 @@ class CobolParser:
                 )
             seen.add(name)
 
+    def _validate_exit_perform(self, program: CobolProgram) -> None:
+        """EXIT PERFORM leaves the innermost *inline* PERFORM; anywhere else it is named and refused (fail closed)."""
+
+        def visit(statements, in_loop: bool) -> None:
+            for stmt in statements:
+                if isinstance(stmt, ExitPerformStatement) and not in_loop:
+                    self._diagnostics.warning(
+                        DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                        "EXIT PERFORM outside an inline PERFORM (or inside a SEARCH, whose lowering is a loop "
+                        "of its own) has no certified Java mapping",
+                        location="EXIT PERFORM",
+                    )
+                    continue
+                inner = in_loop
+                if isinstance(stmt, PerformStatement) and stmt.body:
+                    # a VARYING ... AFTER chain is several nested Java loops: EXIT PERFORM would leave only one of them
+                    inner = not re.search(r"\bAFTER\b", stmt.until_condition or "", re.IGNORECASE)
+                elif isinstance(stmt, SearchStatement):
+                    inner = False
+                for value in getattr(stmt, "__dict__", {}).values():
+                    if isinstance(value, (tuple, list)):
+                        nested = [v for v in value if hasattr(v, "__dataclass_fields__")]
+                        if nested:
+                            visit(nested, inner)
+
+        for paragraph in program.paragraphs:
+            visit(paragraph.statements, False)
+
+    def _validate_alternate_keys(self, program: CobolProgram) -> None:
+        """Name every ALTERNATE RECORD KEY the certified subset does not cover (fail closed, never silent)."""
+        from engine.transformation.alternate_key import alternate_key_problem
+
+        for fd in program.file_definitions:
+            problem = alternate_key_problem(program, fd)
+            if problem:
+                self._diagnostics.warning(
+                    DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                    f"ALTERNATE RECORD KEY on file {fd.name} is recognised but not lowered: {problem}",
+                    location="FILE-CONTROL",
+                )
+
     def _validate_control_flow(self, program: CobolProgram) -> None:
         """Fail closed on run-unit control flow the Java lowering cannot express.
 
@@ -942,11 +1260,22 @@ class CobolParser:
         paragraphs = program.paragraphs
         if not paragraphs:
             return
+        if has_goto(paragraphs):
+            reasons = goto_plan_reasons(paragraphs, bool(program.linkage_section))
+            if reasons:
+                self._diagnostics.warning(
+                    DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                    "GO TO is outside the certified subset (" + ", ".join(reasons)
+                    + "): control flow is lowered to a comment and the program fails closed",
+                    location="GO TO",
+                )
+            else:
+                return  # CobolFlow runs the paragraphs; STOP RUN / GOBACK anywhere end the run unit
         chain = fall_through_chain(paragraphs)
         performed = performed_paragraphs(paragraphs)
         driver = paragraphs[0]
         if driver.name.upper() in performed:
-            for stmt in _walk_statements(driver.statements):
+            for stmt in walk_statements(driver.statements):
                 if isinstance(stmt, RUN_UNIT_TERMINATORS):
                     self._diagnostics.warning(
                         DiagnosticCode.UNSUPPORTED_CONSTRUCT,
@@ -963,7 +1292,7 @@ class CobolParser:
                 and bool(para.statements)
                 and isinstance(para.statements[-1], RUN_UNIT_TERMINATORS)
             )
-            for stmt in _walk_statements(para.statements):
+            for stmt in walk_statements(para.statements):
                 if not isinstance(stmt, terminal):
                     continue
                 if closes_chain and stmt is para.statements[-1]:
@@ -1011,6 +1340,130 @@ class CobolParser:
                     "(GnuCOBOL decodes them compiler-specifically)"
                 )
         return None
+
+    def _validate_numeric_edited_uses(self, program: CobolProgram) -> None:
+        """Name every use of a numeric-edited item outside the certified ones.
+
+        Certified (``tests/integration/test_numeric_edited_oracle.py``): a
+        MOVE of a number (numeric item, numeric literal, ZERO) into the item;
+        DISPLAY of it; MOVE of it into an alphanumeric item (a character
+        copy); it as a STRING sending item.  Everything else - arithmetic,
+        conditions, other writers, MOVE of text into it, MOVE of it into a
+        numeric item (de-editing), INITIALIZE of a group holding it - has no
+        certified lowering and is reported so the program is classified
+        UNSUPPORTED instead of generating Java that treats the edited text
+        as a number.
+        """
+        def collect(items, out):
+            for item in items:
+                out[item.name.upper()] = item
+                collect(getattr(item, "children", ()) or (), out)
+
+        by_name: dict[str, DataItem] = {}
+        collect(program.working_storage, by_name)
+        collect(program.linkage_section, by_name)
+        for fd in program.file_definitions:
+            collect(fd.record_items, by_name)
+        edited = {n for n, item in by_name.items() if item.edit_pic}
+        if not edited:
+            return
+
+        def base_of(name: str) -> str:
+            return name.split("(", 1)[0].strip().upper()
+
+        def numeric_sender(source: object) -> bool:
+            text = str(source or "").strip()
+            if re.fullmatch(r"[+-]?\d*\.?\d+", text):
+                return True
+            if text.upper() in ("ZERO", "ZEROS", "ZEROES"):
+                return True
+            item = by_name.get(base_of(text))
+            return bool(item and item.is_numeric and not item.edit_pic)
+
+        def leaves(item):
+            kids = getattr(item, "children", ()) or ()
+            if not kids:
+                yield item
+            for kid in kids:
+                yield from leaves(kid)
+
+        def statement_text(stmt) -> str:
+            pieces: list[str] = []
+            for field in getattr(stmt, "__dataclass_fields__", {}):
+                value = getattr(stmt, field, None)
+                if isinstance(value, str):
+                    pieces.append(value)
+                elif isinstance(value, (tuple, list)):
+                    pieces.extend(v for v in value if isinstance(v, str))
+            return " ".join(pieces).upper()
+
+        def mentions(stmt) -> set[str]:
+            text = statement_text(stmt)
+            return {
+                name for name in edited
+                if re.search(rf"(?<![A-Z0-9-]){re.escape(name)}(?![A-Z0-9-])", text)
+            }
+
+        def walk(statements):
+            for stmt in statements:
+                yield stmt
+                for attr in (
+                    "body", "then_body", "else_body", "at_end_body",
+                    "not_at_end_body", "invalid_key_body",
+                    "not_invalid_key_body", "size_error_body",
+                    "not_size_error_body",
+                ):
+                    nested = getattr(stmt, attr, None)
+                    if nested:
+                        yield from walk(nested)
+
+        def refuse(name: str, why: str) -> None:
+            self._diagnostics.warning(
+                DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                f"numeric-edited item {name}: {why} has no certified lowering",
+                location=name,
+            )
+
+        for para in program.paragraphs:
+            for stmt in walk(para.statements):
+                verb = type(stmt).__name__.replace("Statement", "").upper()
+                written = {
+                    base_of(t) for t in dict.fromkeys(write_targets(stmt))
+                } & edited
+                for name in sorted(written):
+                    if verb == "MOVE" and numeric_sender(stmt.source):
+                        continue
+                    if verb == "MOVE":
+                        refuse(name, "MOVE of text or an edited value into it")
+                    else:
+                        refuse(name, f"{verb} writing it (only a MOVE of a number is certified)")
+                if verb == "INITIALIZE":
+                    for target in write_targets(stmt):
+                        item = by_name.get(base_of(target))
+                        if item is not None and any(
+                            leaf.edit_pic for leaf in leaves(item)
+                        ):
+                            refuse(item.name.upper(), "INITIALIZE of an item that holds it")
+                read = mentions(stmt) - written
+                if not read or verb in ("DISPLAY", "INITIALIZE"):
+                    continue
+                if verb == "STRING":
+                    continue  # sending item: its characters (target handled above)
+                if verb == "MOVE" and base_of(stmt.source) in read:
+                    targets = stmt.targets or ((stmt.target,) if stmt.target else ())
+                    bad = [
+                        t for t in targets
+                        if (lambda item: item is None or item.is_numeric or item.edit_pic)(
+                            by_name.get(base_of(t))
+                        )
+                    ]
+                    if not bad:
+                        continue
+                    for name in sorted(read):
+                        refuse(name, "MOVE into a numeric or edited item (de-editing)")
+                    continue
+                for name in sorted(read):
+                    refuse(name, f"use in {verb} (only MOVE, DISPLAY and STRING are certified)")
 
     def _validate_redefines(self, program: CobolProgram) -> None:
         """Name every REDEFINES the deterministic lane cannot certify.
@@ -1111,24 +1564,30 @@ class CobolParser:
         or ``WS-REPLACE-COUNT`` are never mistaken for the constructs, and
         ``COPY ... REPLACING`` (a different construct) does not match.
         """
+        governing_verb = ""
         for number, line in enumerate(lines, start=1):
             # Strip a trailing period so a bare reserved word still matches
             # while "LOCAL-STORAGE-FIELD." or "REPLACE-COUNT." cannot.
             candidate = line.rstrip().rstrip(".")
             upper = candidate.upper()
-            # Reference modification (``WS-X(2:3)``) has no Java mapping;
-            # name it here instead of letting the mapper emit Java that
-            # fails at javac (audit T10).
-            if re.search(
-                r"[A-Z0-9][\w-]*\s*\([^()'\"]*:[^()'\"]*\)",
-                self._mask_quoted(upper),
-            ):
-                self._diagnostics.warning(
-                    DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                    "Reference modification (identifier(offset:length)) is "
-                    "not supported",
-                    location=f"line {number}",
-                )
+            # Reference modification (``WS-X(2:3)``) is certified as a MOVE sender / receiver, a DISPLAY operand and an
+            # operand of a relation in IF / WHEN / UNTIL / EVALUATE (``engine/transformation/refmod.py``); in any other
+            # statement it is named here instead of letting the mapper emit Java that fails at javac (audit T10).
+            masked = self._mask_quoted(upper)
+            for found in REFMOD_ANYWHERE.finditer(masked):
+                before = list(_REFMOD_VERBS.finditer(masked[: found.start()]))
+                verb = before[-1].group(1) if before else governing_verb
+                if verb not in _REFMOD_CERTIFIED_VERBS:
+                    self._diagnostics.warning(
+                        DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                        "Reference modification (identifier(offset:length)) is only certified in MOVE, DISPLAY and "
+                        "IF / WHEN / UNTIL conditions, not in "
+                        f"{verb or 'this statement'}",
+                        location=f"line {number}",
+                    )
+            verbs_here = list(_REFMOD_VERBS.finditer(masked))
+            if verbs_here:
+                governing_verb = verbs_here[-1].group(1)
             if re.search(r"(?<![\w-])LOCAL-STORAGE(?![\w-])", upper):
                 self._diagnostics.warning(
                     DiagnosticCode.UNSUPPORTED_CONSTRUCT,
@@ -1224,8 +1683,33 @@ class CobolParser:
         found: list[tuple[str, str | None, str]] = []
         for m in _SELECT_ASSIGN.finditer(cls._file_control_text(lines)):
             literal = m.group(3) if m.group(2) else None
-            found.append((m.group(1).upper(), literal, m.group(0).split(None, 2)[-1]))
+            # Quoted: the whole clause text; unquoted: the bare target word
+            # (a DD name candidate, EXTERNAL, DISK, ...).
+            target = m.group(0).split(None, 2)[-1] if literal is not None else (m.group(4) or "")
+            found.append((m.group(1).upper(), literal, target))
         return found
+
+    #: ``ASSIGN TO <word>`` words that are device or format keywords, not DD names.
+    _ASSIGN_KEYWORDS = frozenset({
+        "EXTERNAL", "DYNAMIC", "DISK", "PRINTER", "PRINTER-1", "PRINT", "TAPE",
+        "KEYBOARD", "DISPLAY", "USING", "LINE", "SEQUENTIAL", "RANDOM",
+        "STDIN", "STDOUT", "SYSIN", "SYSOUT", "SYSPRINT", "SYS000", "S1",
+    })
+
+    @classmethod
+    def _ddname(cls, target: str) -> str | None:
+        """The DD name of ``ASSIGN TO <target>`` when it is the certified plain form.
+
+        Certified (``tests/integration/test_ddname_oracle.py``): an upper-case
+        identifier that is not a device/format keyword and not one of the names
+        the lowering treats as standard output. Anything else stays refused.
+        """
+        if (
+            re.fullmatch(r"[A-Z][A-Z0-9-]{0,29}", target or "")
+            and target not in cls._ASSIGN_KEYWORDS
+        ):
+            return target
+        return None
 
     def _with_return_code_register(
         self, source, working_storage, linkage_section, using_parameters, paragraphs,
@@ -1329,14 +1813,15 @@ class CobolParser:
                     and record.pic_length > 0 and record.occurs is None
                     and record.redefines is None and record.usage is None
                 )
-                if not elementary and record.name.upper() not in certified:
+                if (not elementary and record.name.upper() not in certified
+                        and not certified_binary_record(fd)):
                     problem = (
                         f"record {record.name} is not a certified layout (signed, "
                         "scaled or non-DISPLAY fields, FILLER, OCCURS or REDEFINES)"
                     )
             if problem is None:
                 for para in program.paragraphs:
-                    for stmt in _walk_statements(para.statements):
+                    for stmt in walk_statements(para.statements):
                         if problem or getattr(stmt, "file_name", "").upper() != name:
                             continue
                         if isinstance(stmt, OpenStatement) and stmt.mode.upper() == "I-O":
@@ -1370,6 +1855,21 @@ class CobolParser:
                 "Expected IDENTIFICATION DIVISION with PROGRAM-ID.",
                 location="source input",
             )
+
+    @staticmethod
+    def _program_markers(lines: list[str]) -> list[tuple[str, str, int]]:
+        """``(kind, name, logical index)`` of every ``PROGRAM-ID`` and ``END PROGRAM`` header, source order.
+
+        Recorded for the trace only (more than one ``PROGRAM-ID`` means a nested or batched program, which the IR does
+        not model); ``_parse_program_id`` still reads the first, so the IR is unchanged.
+        """
+        found: list[tuple[str, str, int]] = []
+        for index, line in enumerate(lines):
+            head = re.match(r"(PROGRAM-ID|END\s+PROGRAM)\s*\.?\s*([^\s.]+)?", line, re.IGNORECASE)
+            if head is not None:
+                kind = "program-id" if head.group(1).upper().startswith("PROGRAM") else "end-program"
+                found.append((kind, (head.group(2) or "").strip("'\"").upper(), index))
+        return found
 
     def _parse_program_id(self, lines: list[str]) -> str:
         """Extract PROGRAM-ID from IDENTIFICATION DIVISION."""
@@ -1473,16 +1973,9 @@ class CobolParser:
                             key_type=FileKeyType.ALTERNATE,
                             is_duplicated=is_dup,
                         ))
-                        # The IR keeps the key, but the mapper builds no
-                        # alternate index.  Name the gap instead of silently
-                        # dropping a declared access path.
-                        self._diagnostics.warning(
-                            DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                            f"ALTERNATE RECORD KEY IS {alt_name} is recognised "
-                            "but not lowered: the generated runtime builds no "
-                            "alternate index",
-                            location="FILE-CONTROL",
-                        )
+                        # Whether the alternate index is certified depends on the whole program
+                        # (alternate_key.alternate_key_problem): the decision and its UNSUPPORTED_CONSTRUCT
+                        # diagnostic are made after parsing, in _validate_alternate_keys.
 
                 # RELATIVE KEY IS
                 if "RELATIVE KEY" in upper:
@@ -1522,18 +2015,37 @@ class CobolParser:
                 location=m.group(1).upper(),
             )
         paths = {}
+        kinds: dict[str, str] = {}
+        # GnuCOBOL reads ``ASSIGN TO <data-item>`` as a variable file name, not a DD name,
+        # so a target that is also declared as a data item is never a plain ddname.
+        data_names = {
+            m.group(1).upper()
+            for m in re.finditer(
+                r"(?:^|\s)(?:0[1-9]|[1-4]\d|66|77|88)\s+([A-Za-z][\w-]*)",
+                "\n".join(lines), re.MULTILINE,
+            )
+        }
         for name, literal, target in self._select_assignments(lines):
-            paths[name] = literal
-            if literal is None:
+            ddname = self._ddname(target) if literal is None else None
+            if ddname and ddname in data_names:
+                ddname = None
+            paths[name] = literal if literal is not None else ddname
+            kinds[name] = "DDNAME" if ddname else "LITERAL"
+            if literal is None and ddname is None:
                 self._diagnostics.warning(
                     DiagnosticCode.UNSUPPORTED_CONSTRUCT,
                     f"File {name} has no literal file name ({target}): only "
-                    "ASSIGN to a quoted file name is certified; a data-name or "
-                    "device assignment has no oracle-proven Java binding",
+                    "ASSIGN to a quoted file name or a plain upper-case DD name "
+                    "is certified; a data-name, device, EXTERNAL or lower-case "
+                    "assignment has no oracle-proven Java binding",
                     location=name,
                 )
         return [
-            replace(fd, container_path=paths.get(fd.name.upper()) or "")
+            replace(
+                fd,
+                container_path=paths.get(fd.name.upper()) or "",
+                assign_kind=kinds.get(fd.name.upper(), "LITERAL"),
+            )
             for fd in file_defs
         ]
 
@@ -1542,32 +2054,38 @@ class CobolParser:
         in_file_section = False
         file_defs: list[FileDefinition] = []
         current_fd: str | None = None
+        current_sort = False
         current_record: str | None = None
         current_items: list[DataItem] = []
         record_lines: list[list[str]] = []
+        record_index: list[list[int]] = []      # logical line index of each line of ``record_lines`` (for the trace)
 
-        for line in lines:
+        for line_index, line in enumerate(lines):
             upper = line.upper().strip()
             if upper == "FILE SECTION.":
                 in_file_section = True
                 continue
             if in_file_section:
-                if upper.startswith("FD "):
+                if upper.startswith(("FD ", "SD ")):
                     if current_fd and current_record:
                         file_defs.append(FileDefinition(
                             name=current_fd,
                             container_path="",
                             record_name=current_record,
                             record_items=tuple(current_items),
-                            record_groups=self._record_groups(record_lines),
+                            record_groups=self._record_groups(record_lines, record_index),
+                            is_sort_file=current_sort,
                         ))
+                    current_sort = upper.startswith("SD ")
                     parts = line.strip().split()
                     current_fd = parts[1].rstrip(".") if len(parts) >= 2 else None
                     current_record = None
                     current_items = []
                     record_lines = []
+                    record_index = []
                 elif current_fd and upper.startswith("01 "):
                     record_lines.append([line])
+                    record_index.append([line_index])
                     parts = line.strip().split()
                     if len(parts) >= 2:
                         current_record = parts[1].rstrip(".")
@@ -1591,6 +2109,7 @@ class CobolParser:
                 elif current_fd and re.match(r"\d{2}\s+", upper):
                     if record_lines:
                         record_lines[-1].append(line)
+                        record_index[-1].append(line_index)
                     # Handle sub-level items (05, 10, 15, etc.)
                     parts = line.strip().split()
                     if len(parts) >= 2:
@@ -1619,34 +2138,45 @@ class CobolParser:
                             container_path="",
                             record_name=current_record,
                             record_items=tuple(current_items),
-                            record_groups=self._record_groups(record_lines),
+                            record_groups=self._record_groups(record_lines, record_index),
+                            is_sort_file=current_sort,
                         ))
                     break
                 elif record_lines and upper:
                     # The rest of an entry continued on the next line
                     # (``OCCURS 5.``): part of the record's description.
                     record_lines[-1].append(line)
+                    record_index[-1].append(line_index)
         return file_defs
 
-    @staticmethod
-    def _record_groups(records: list[list[str]]) -> tuple[DataItem, ...]:
+    def _record_groups(self, records: list[list[str]], indexes: list[list[int]]) -> tuple[DataItem, ...]:
         """Each 01 record description of an FD as a data-description tree.
 
         Parsed by a scratch parser: the FILE SECTION pass has already
         reported every diagnostic these lines raise.
         """
         scratch = CobolParser()
-        return tuple(
-            item
-            for lines in records
-            for item in scratch.parse_data_description_lines(lines)
-            if item.level == 1
-        )
+        groups: list[DataItem] = []
+        for lines, where in zip(records, indexes):
+            # a record's lines are traced only when they are consecutive logical lines (else no position is claimed)
+            consecutive = bool(where) and where == list(range(where[0], where[0] + len(where)))
+            parsed = scratch.parse_data_description_lines(
+                lines, base=where[0] if consecutive else -1, section="file" if consecutive else "")
+            groups.extend(item for item in parsed if item.level == 1)
+        self._trace_decls.extend(scratch._trace_decls)
+        return tuple(groups)
 
-    def parse_data_description_lines(self, lines: list[str]) -> list[DataItem]:
-        """Parse COBOL data-description entries for WORKING-STORAGE, LINKAGE or COPYBOOKs."""
+    def parse_data_description_lines(
+        self, lines: list[str], *, base: int = -1, section: str = ""
+    ) -> list[DataItem]:
+        """Parse COBOL data-description entries for WORKING-STORAGE, LINKAGE or COPYBOOKs.
+
+        ``base`` (the logical line index of ``lines[0]`` in the program text) and ``section`` are given only by the
+        program's own sections: they make the parser record where each entry was read (``last_trace``).  A copybook
+        or scratch parse leaves them out and records nothing.
+        """
         parsed = []
-        for stripped in self._data_description_entries(lines):
+        for stripped, entry_start, entry_end in self._data_description_entries_traced(lines):
             m = re.match(r"^(\d{1,2})\s+([A-Z0-9][\w-]*)\b(.*)$", stripped, re.IGNORECASE)
             if not m:
                 continue
@@ -1655,6 +2185,11 @@ class CobolParser:
             # (same length), so a VALUE literal containing "VALUE", "PIC",
             # "OCCURS" ... is never read as a clause.
             clauses = _mask_literal_contents(rest)
+            if section and base >= 0:
+                for word, note in (("RENAMES", "RENAMES"), ("GLOBAL", "GLOBAL"), ("EXTERNAL", "EXTERNAL")):
+                    if level == 66 and word == "RENAMES" or re.search(
+                            rf"(?<![\w-]){word}(?![\w-])", clauses, re.IGNORECASE):
+                        self._trace_entry_notes.append((note, name.upper(), base + entry_start))
             if level == 66:
                 self._diagnostics.warning(
                     DiagnosticCode.UNSUPPORTED_CONSTRUCT,
@@ -1662,10 +2197,34 @@ class CobolParser:
                     location=name,
                 )
                 continue
+            pic = re.search(
+                r"\bPIC(?:TURE)?\s+(?:IS\s+)?(\S+?)\.?(?=\s|$)", clauses, re.IGNORECASE
+            )
+            edited = None
+            if pic:
+                try:
+                    edited = parse_numeric_edited(pic.group(1))
+                except UnsupportedEditedPicture as exc:
+                    raise CobolParseError(
+                        f"Unsupported numeric-edited PIC clause: {pic.group(1).upper()} ({exc})"
+                    ) from exc
+            if edited is not None:
+                pic_type, pic_length, decimals = (
+                    PicType.ALPHANUMERIC, edited.width, 0
+                )
+            elif pic:
+                pic_type, pic_length, decimals = self._parse_pic_details(pic.group(1))
+            else:
+                pic_type, pic_length, decimals = PicType.ALPHANUMERIC, 0, 0
+            blank_when_zero = bool(re.search(
+                r"\bBLANK\s+(?:WHEN\s+)?ZEROE?S?\b", clauses, re.IGNORECASE
+            ))
             for clause, pattern in (
-                ("JUSTIFIED", r"\bJUST(?:IFIED)?\b"),
+                ("JUSTIFIED", r"(?<![\w-])JUST(?:IFIED)?(?![\w-])"),
                 ("BLANK WHEN ZERO", r"\bBLANK\s+(?:WHEN\s+)?ZEROE?S?\b"),
             ):
+                if clause == "BLANK WHEN ZERO" and edited is not None and not edited.has_star:
+                    continue  # certified for numeric-edited items (not with *)
                 if re.search(pattern, clauses, re.IGNORECASE):
                     self._diagnostics.warning(
                         DiagnosticCode.UNSUPPORTED_CONSTRUCT,
@@ -1673,11 +2232,6 @@ class CobolParser:
                         "content and has no certified lowering",
                         location=name,
                     )
-            pic = re.search(r"\bPIC(?:TURE)?\s+([A-Z0-9()V+\-]+)", clauses, re.IGNORECASE)
-            if pic:
-                pic_type, pic_length, decimals = self._parse_pic_details(pic.group(1))
-            else:
-                pic_type, pic_length, decimals = PicType.ALPHANUMERIC, 0, 0
             value_m = re.search(r"(?:^|\s)VALUE\s+(.+?)(?=\s+(?:PIC|OCCURS|REDEFINES|VALUE)\b|\.$|$)", clauses, re.IGNORECASE)
             occurs_m = re.search(r"\bOCCURS\s+(\d+)", clauses, re.IGNORECASE)
             odo_m = re.search(
@@ -1686,6 +2240,11 @@ class CobolParser:
                 re.IGNORECASE,
             )
             redef_m = re.search(r"\bREDEFINES\s+([A-Z0-9][\w-]*)", clauses, re.IGNORECASE)
+            indexed_by = self._indexed_by(clauses)
+            key_match = re.search(
+                r"\b(ASCENDING|DESCENDING)\s+KEY\s+(?:IS\s+)?([A-Z0-9][\w-]*)", clauses, re.IGNORECASE)
+            key_order = (key_match.group(1).upper()
+                         if key_match and key_match.group(2).upper().rstrip(".") == name.upper() else "")
             usage = _parse_usage_clause(clauses)
             self._note_usage(name, usage)
             occurs_depending_on: str | None = None
@@ -1700,10 +2259,37 @@ class CobolParser:
                     "lowering",
                     location=name,
                 )
-            parsed.append((level, DataItem(
+            if edited is not None:
+                for clause, present in (
+                    ("VALUE", value_m is not None),
+                    ("OCCURS", occurs_m is not None),
+                    ("REDEFINES", redef_m is not None),
+                    ("USAGE", usage is not None),
+                ):
+                    if present:
+                        self._diagnostics.warning(
+                            DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                            f"{clause} on numeric-edited item {name} has no "
+                            "certified lowering",
+                            location=name,
+                        )
+            # Clause words are bounded by (?<![\w-]) / (?![\w-]) so a data name such as SYNC-AREA or
+            # SEPARATE-X inside REDEFINES / INDEXED BY / DEPENDING ON is never read as a clause.
+            sign_found = (
+                re.search(r"(?<![\w-])SIGN\s+(?:IS\s+)?(LEADING|TRAILING)(?![\w-])", clauses, re.IGNORECASE)
+                or re.search(r"(?<![\w-])(LEADING|TRAILING)\s+SEPARATE(?![\w-])", clauses, re.IGNORECASE)
+            )
+            sign_position = sign_found.group(1).upper() if sign_found else ""
+            parsed.append((level, entry_start, entry_end, DataItem(
                 name=name, level=level, pic_type=pic_type, pic_length=pic_length,
                 decimal_places=decimals,
-                signed=self._pic_is_signed(pic.group(1)) if pic else False,
+                sign_position=sign_position,
+                sign_separate=bool(sign_position and re.search(r"(?<![\w-])SEPARATE(?![\w-])", clauses, re.IGNORECASE)),
+                synchronized=bool(re.search(r"(?<![\w-])SYNC(?:HRONIZED)?(?![\w-])", clauses, re.IGNORECASE)),
+                justified=bool(re.search(r"(?<![\w-])JUST(?:IFIED)?(?![\w-])", clauses, re.IGNORECASE)),
+                edit_pic=edited.expanded if edited is not None else None,
+                blank_when_zero=bool(edited is not None and blank_when_zero),
+                signed=self._pic_is_signed(pic.group(1)) if pic and edited is None else False,
                 value=(
                     rest[value_m.start(1):value_m.end(1)].strip().rstrip(".")
                     if value_m else None
@@ -1712,6 +2298,8 @@ class CobolParser:
                 occurs_depending_on=occurs_depending_on,
                 redefines=redef_m.group(1).rstrip(".") if redef_m else None,
                 usage=usage,
+                indexed_by=indexed_by,
+                key_order=key_order,
             )))
         # Build the group hierarchy with mutable child lists, then freeze it.
         # The previous implementation rebuilt immutable parents and kept stale
@@ -1719,19 +2307,20 @@ class CobolParser:
         # (e.g. a sibling REDEFINES after a nested subgroup) was silently
         # dropped: replace_node could not find the stale grandparent.
         class _Pending:
-            __slots__ = ("level", "item", "children")
+            __slots__ = ("level", "item", "children", "entry")
 
-            def __init__(self, level: int, item: DataItem) -> None:
+            def __init__(self, level: int, item: DataItem, entry: tuple[int, int]) -> None:
                 self.level = level
                 self.item = item
+                self.entry = entry
                 self.children: list[_Pending] = []
 
         roots: list[_Pending] = []
         stack: list[_Pending] = []
-        for level, item in parsed:
+        for level, entry_start, entry_end, item in parsed:
             while stack and stack[-1].level >= level:
                 stack.pop()
-            node = _Pending(level, item)
+            node = _Pending(level, item, (entry_start, entry_end))
             if stack:
                 stack[-1].children.append(node)
             else:
@@ -1739,7 +2328,7 @@ class CobolParser:
             stack.append(node)
 
         def freeze(node: _Pending) -> DataItem:
-            return DataItem(
+            frozen = DataItem(
                 name=node.item.name,
                 level=node.item.level,
                 pic_type=node.item.pic_type,
@@ -1751,13 +2340,29 @@ class CobolParser:
                 occurs_depending_on=node.item.occurs_depending_on,
                 redefines=node.item.redefines,
                 usage=node.item.usage,
+                indexed_by=node.item.indexed_by,
+                key_order=node.item.key_order,
+                edit_pic=node.item.edit_pic,
+                blank_when_zero=node.item.blank_when_zero,
+                sign_position=node.item.sign_position,
+                sign_separate=node.item.sign_separate,
+                synchronized=node.item.synchronized,
+                justified=node.item.justified,
                 children=tuple(freeze(child) for child in node.children),
             )
+            if section and base >= 0:
+                self._trace_decls.append(DeclarationFrame(
+                    frozen, base + node.entry[0], base + node.entry[1], section))
+            return frozen
 
         return [freeze(root) for root in roots]
 
     @staticmethod
     def _data_description_entries(lines: list[str]) -> list[str]:
+        return [entry for entry, _first, _last in CobolParser._data_description_entries_traced(lines)]
+
+    @staticmethod
+    def _data_description_entries_traced(lines: list[str]) -> list[tuple[str, int, int]]:
         """Join physical lines into whole data-description entries.
 
         An entry runs from its level number to its terminating period, so a
@@ -1766,18 +2371,21 @@ class CobolParser:
         lost and the field became an alphanumeric String).
         """
         entries: list[str] = []
+        spans: list[tuple[int, int]] = []   # (first, last) index in ``lines`` of every entry
         open_entry = False
-        for raw in lines:
+        for index, raw in enumerate(lines):
             stripped = raw.strip()
             if not stripped or stripped.startswith(("*", "/")):
                 continue
             starts_entry = re.match(r"^\d{1,2}\s+\S", stripped) is not None
             if not starts_entry and open_entry and entries:
                 entries[-1] = f"{entries[-1]} {stripped}"
+                spans[-1] = (spans[-1][0], index)
             else:
                 entries.append(stripped)
+                spans.append((index, index))
             open_entry = not entries[-1].rstrip().endswith(".")
-        return entries
+        return [(entry, first, last) for entry, (first, last) in zip(entries, spans)]
 
     @staticmethod
     def _pic_is_signed(pic_str: str) -> bool:
@@ -1804,7 +2412,8 @@ class CobolParser:
         if start is None:
             return []
         end = next((i for i in range(start, len(lines)) if "PROCEDURE DIVISION" in lines[i].upper()), len(lines))
-        return self.parse_data_description_lines(lines[start:end])
+        return self.parse_data_description_lines(
+            lines[start:end], base=start if lines is self._trace_main else -1, section="linkage")
 
     def _parse_procedure_using(self, lines: list[str]) -> list[str]:
         for line in lines:
@@ -1847,7 +2456,8 @@ class CobolParser:
             ),
             len(lines),
         )
-        roots = self.parse_data_description_lines(lines[start:end])
+        roots = self.parse_data_description_lines(
+            lines[start:end], base=start if lines is self._trace_main else -1, section="working-storage")
         items: list[DataItem] = list(roots)
         seen: set[str] = {root.name.upper() for root in roots}
         for root in roots:
@@ -1944,6 +2554,8 @@ class CobolParser:
                         ))
                     current_paragraph = name
                     current_statements = []
+                    if lines is self._trace_main:
+                        self._trace_paragraphs.append((name, i))
                     i += 1
                     continue
 
@@ -1954,6 +2566,8 @@ class CobolParser:
             if current_paragraph is None:
                 current_paragraph = "MAIN"
                 current_statements = []
+                if lines is self._trace_main:
+                    self._trace_paragraphs.append(("MAIN", i))
             if current_paragraph:
                 stmt, new_i = self._parse_statement(lines, i)
                 if stmt is not None:
@@ -1972,9 +2586,47 @@ class CobolParser:
         return paragraphs
 
     def _parse_statement(self, lines: list[str], start: int) -> tuple[Any, int]:
+        """Parse one statement (see ``_parse_statement_impl``) and record where it started, beside the IR.
+
+        A statement parsed from the program's own logical lines starts on logical line ``start``.  One parsed from a
+        synthetic list (an inline fragment, a header re-parse, a clause body) is inside the statement being parsed,
+        so it is recorded with that statement's start line and ``inline=True``: a position claim of "inside the
+        statement that begins there", never a line of its own.
+        """
+        if lines is self._trace_main:
+            frame_start, inline = start, False
+        elif self._trace_stack:
+            frame_start, inline = self._trace_stack[-1], True
+        else:
+            return self._parse_statement_impl(lines, start)
+        self._trace_stack.append(frame_start)
+        try:
+            statement, following = self._parse_statement_impl(lines, start)
+        finally:
+            self._trace_stack.pop()
+        if statement is not None:
+            self._trace_statements.append(StatementFrame(statement, frame_start, inline, len(self._trace_stack)))
+        return statement, following
+
+    def _parse_statement_impl(self, lines: list[str], start: int) -> tuple[Any, int]:
         """Parse a single statement starting at the given line index."""
         line = lines[start].strip()
         upper = line.upper()
+
+        # EXEC SQL ... END-EXEC: one statement, captured whole before any COBOL verb
+        if re.match(r"EXEC\s+SQL\b", upper):
+            return self._parse_exec_sql(lines, start)
+
+        # EXEC CICS ... END-EXEC: one refused region.  Its inner READ / WRITE /
+        # DELETE are CICS commands, never COBOL file verbs (G-22).
+        if re.match(r"EXEC\s+CICS\b", upper):
+            return self._parse_exec_cics(lines, start)
+        if re.search(r"(?<![\w-])EXEC\s+CICS(?![\w-])", _mask_literal_contents(upper)):
+            # inside a compound statement (for example an inline IF): name it, never miss it
+            self._diagnostics.warning(
+                DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                "EXEC CICS inside a compound statement is not lowered: EXEC CICS is outside the "
+                "certified deterministic Java lane", location=f"line {start + 1}")
 
         # OPEN
         if upper.startswith("OPEN "):
@@ -2072,6 +2724,13 @@ class CobolParser:
         if upper.startswith("EXIT PROGRAM"):
             return ExitProgramStatement(), start + 1
 
+        # Plain EXIT is a no-op: it only gives a PERFORM ... THRU range its last paragraph. (EXIT PERFORM, EXIT
+        # PARAGRAPH and EXIT SECTION transfer control and stay unsupported.)
+        if re.fullmatch(r"EXIT\s*\.?", line, re.IGNORECASE):
+            return None, start + 1
+        if re.fullmatch(r"EXIT\s+PERFORM\s*\.?", line, re.IGNORECASE):
+            return ExitPerformStatement(), start + 1
+
         # GOBACK — terminate this program and return to the caller.
         # Semantically equivalent to EXIT PROGRAM for the generated Java lane.
         if upper.startswith("GOBACK"):
@@ -2080,6 +2739,18 @@ class CobolParser:
         # STOP RUN
         if upper.startswith("STOP RUN"):
             return StopRunStatement(), start + 1
+
+        # SEARCH table ... WHEN ...
+        if upper.startswith("SEARCH "):
+            return self._parse_search(lines, start)
+
+        # SORT / MERGE sd ... USING f... GIVING g
+        if upper.startswith(("SORT ", "MERGE ")):
+            return self._parse_sort(lines, start)
+
+        # INSPECT — literal TALLYING / REPLACING / CONVERTING subset
+        if upper.startswith("INSPECT "):
+            return self._parse_inspect(lines, start)
 
         # ACCEPT target [FROM source]
         if upper.startswith("ACCEPT "):
@@ -2381,8 +3052,16 @@ class CobolParser:
             raw_file = ""
         file_name = raw_file
 
-        # Find record name from FILE SECTION (convention: FILE-NAME becomes record)
-        record_name = file_name.replace("-FILE", "-REC").replace("_FILE", "_REC")
+        # The record comes from the file's own FD, never from its name.
+        record_name = self._ownership.buffer_record.get(file_name, "")
+        if file_name and not record_name:
+            self._diagnostics.error(
+                DiagnosticCode.UNDEFINED_FILE,
+                f"READ {file_name}: no FD in the FILE SECTION declares this "
+                "file's record; the file/record binding is not guessed from "
+                "names",
+                location=file_name,
+            )
 
         read_next = bool(re.search(r"\bNEXT\b", header_text, re.IGNORECASE))
         key_match = re.search(
@@ -2432,13 +3111,8 @@ class CobolParser:
                 location=record_name,
             )
 
-        # Determine file name from the FILE SECTION record owner.  The
-        # "-REC" -> "-FILE" convention is only a fallback for programs whose
-        # record never appears in a FILE SECTION FD.
-        file_name = (
-            self._record_owner.get(record_name)
-            or record_name.replace("-REC", "-FILE").replace("_REC", "_FILE")
-        )
+        # Determine file name from the FILE SECTION record owner only.
+        file_name = self._owning_file(record_name, "WRITE")
 
         sections, next_index = self._collect_file_clauses(
             lines, start, allowed, ("END-WRITE",), f"WRITE {record_name}",
@@ -2451,6 +3125,33 @@ class CobolParser:
             invalid_key_body=tuple(sections["invalid"]),
             not_invalid_key_body=tuple(sections["not_invalid"]),
         ), next_index
+
+    def _owning_file(self, record_name: str, verb: str) -> str:
+        """The FD that owns ``record_name``, or ``""`` after a named error.
+
+        Ownership is taken only from the FILE SECTION.  A record declared by
+        no FD, or by several, is refused with a diagnostic instead of being
+        bound through a ``-REC`` / ``-FILE`` naming guess.
+        """
+        owner = self._ownership.owners.get(record_name)
+        if owner:
+            return owner
+        fds = self._ownership.ambiguous.get(record_name)
+        if fds:
+            self._diagnostics.error(
+                DiagnosticCode.SEMANTIC_ERROR,
+                f"{verb} {record_name}: record is declared under more than one "
+                f"FD ({', '.join(fds)}); the owning file is ambiguous",
+                location=record_name,
+            )
+        else:
+            self._diagnostics.error(
+                DiagnosticCode.UNDEFINED_FILE,
+                f"{verb} {record_name}: no FD in the FILE SECTION declares this "
+                "record; the owning file is not guessed from names",
+                location=record_name,
+            )
+        return ""
 
     def _parse_close(self, lines: list[str], start: int) -> tuple[CloseStatement, int]:
         """Parse CLOSE file (single-file deterministic subset)."""
@@ -2541,16 +3242,9 @@ class CobolParser:
         from_match = re.search(r"\bFROM\s+(\S+)", header_text, re.IGNORECASE)
         from_field = from_match.group(1).rstrip(".") if from_match else ""
 
-        # Bind the file through the FILE SECTION record-owner map
-        # first, exactly like WRITE — the "-REC" -> "-FILE" convention is
-        # only a fallback for records no FD declares.  Before that map
-        # was consulted, the heuristic ran alone, so a convention-breaking
-        # record bound to a wrong file name and the mapper silently
-        # degraded the REWRITE to a comment.
-        file_name = (
-            self._record_owner.get(record_name)
-            or record_name.replace("-REC", "-FILE").replace("_REC", "_FILE")
-        )
+        # Bind the file through the FILE SECTION record-owner map, exactly
+        # like WRITE; there is no naming fallback.
+        file_name = self._owning_file(record_name, "REWRITE")
 
         sections, next_index = self._collect_file_clauses(
             lines, start, allowed, ("END-REWRITE",), f"REWRITE {record_name}",
@@ -2645,6 +3339,17 @@ class CobolParser:
             nxt = lines[i + 1].strip()
             # Never absorb a comment or a blank line into the expression.
             if not nxt or nxt.startswith("*"):
+                if nxt.startswith("*") and _reads_as_operator_continuation(nxt):
+                    # ``* B`` / ``** (E + 1)`` after an unfinished expression is either a comment or the rest of the
+                    # statement: the text cannot tell them apart. Dropping it silently would compute a different
+                    # value, so the statement is named and the program fails closed.
+                    self._diagnostics.warning(
+                        DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                        f"A line beginning with '*' ({nxt[:40]}) follows an unfinished arithmetic statement: it is a "
+                        "comment or an operator continuation and the parser cannot tell which; the statement fails "
+                        "closed (put the operator at the end of the previous line)",
+                        location=f"line {i + 2}",
+                    )
                 break
             masked = self._mask_quoted(nxt)
             if any(
@@ -2664,6 +3369,13 @@ class CobolParser:
             parts.append(nxt)
         return " ".join(parts), i + 1
 
+    def _move_source_expression(self, source: str) -> Expression:
+        """The MOVE sender as an expression; a certified intrinsic function is kept as a call without a diagnostic."""
+        function = parse_function(source)
+        if function is not None:
+            return IntrinsicCall(name=function.name, arguments=source)
+        return self._build_expression(source)
+
     def _parse_move(self, lines: list[str], start: int) -> tuple[MoveStatement, int]:
         """Parse MOVE source TO target statement."""
         line, end = self._join_arithmetic_continuation(lines, start)
@@ -2671,7 +3383,7 @@ class CobolParser:
         match = re.search(r"MOVE\s+(.+?)\s+TO\s+(.+?)(?:\.)?$", line, re.IGNORECASE)
         if match:
             source = match.group(1).strip()
-            targets = tuple(t.rstrip(".,") for t in match.group(2).split() if t.strip(" ,"))
+            targets = tuple(t.rstrip(".,") for t in split_outside_parentheses(match.group(2)) if t.strip(" ,"))
             if any(
                 t.upper() in _STATEMENT_WORDS or not _DATA_REFERENCE.fullmatch(t)
                 for t in targets
@@ -2686,7 +3398,7 @@ class CobolParser:
                 source=source,
                 target=target,
                 targets=targets,
-                source_expr=self._build_expression(source),
+                source_expr=self._move_source_expression(source),
                 target_ref=FieldReference(name=target) if target else None,
             ), end
 
@@ -3057,6 +3769,8 @@ class CobolParser:
                     fragment = fragment[: terminator.start()].strip()
             if not fragment:
                 continue
+            if re.fullmatch(r"CONTINUE\s*\.?", fragment, re.IGNORECASE):
+                continue  # CONTINUE does nothing: it only gives its scope a statement
             synthetic = [fragment]
             stmt, next_i = self._parse_statement(synthetic, 0)
             if stmt is not None and next_i >= len(synthetic):
@@ -3069,6 +3783,7 @@ class CobolParser:
         """Lower EVALUATE/WHEN into nested IF statements."""
         subject = lines[start].strip()[len("EVALUATE "):].rstrip(".").strip()
         arms = []
+        arm_has_text: list[bool] = []
         i = start + 1
         while i < len(lines):
             u = lines[i].strip().upper()
@@ -3086,6 +3801,7 @@ class CobolParser:
             # `WHEN 1 DISPLAY "ONE"`.  Without this split the statement text
             # was absorbed into `spec`, turning it into a bogus comparison
             # operand and silently dropping an executable statement.
+            before_split = spec
             spec, inline = split_condition_from_inline_statements(spec)
             if inline:
                 inlined, unparsed = self._parse_inline_statements(inline)
@@ -3096,13 +3812,19 @@ class CobolParser:
                         f"Inline WHEN statement did not parse into IR: {lost[:60]}",
                         location="EVALUATE",
                     )
-            closed = bool(inline) and self._ends_sentence(when_line)
+            # ``WHEN 1 CONTINUE``: the splitter treats a bare CONTINUE as structure and returns no statement text,
+            # but it is the arm's statement - the arm must not be stacked with the next WHEN
+            has_text = bool(inline) or bool(re.search(r"(?<![\w-])CONTINUE\s*\.?\s*$", before_split, re.IGNORECASE))
+            closed = has_text and self._ends_sentence(when_line)
+            # statement text (even CONTINUE, which has no IR) means the arm is not stacked with the next WHEN
+            arm_has_text.append(has_text)
             while (
                 not closed
                 and i < len(lines)
                 and not lines[i].strip().upper().startswith(("WHEN ", "END-EVALUATE"))
             ):
                 stmt, new_i = self._parse_statement(lines, i)
+                arm_has_text[-1] = True
                 if stmt is not None:
                     body.append(stmt)
                 i = max(new_i, i + 1)
@@ -3112,7 +3834,21 @@ class CobolParser:
             arms.append((spec, tuple(body)))
             if closed:
                 break
+        # ``WHEN 1`` directly followed by ``WHEN 2 stmt`` stacks the two: both values run ``stmt`` (an arm with no
+        # statement of its own shares the next arm's)
+        stacked: list[tuple[str, tuple[Any, ...]]] = []
+        pending: list[str] = []
+        for position, (arm_spec, arm_body) in enumerate(arms):
+            pending.append(arm_spec)
+            if arm_body or arm_has_text[position] or position == len(arms) - 1:
+                stacked.append((_STACK_SEPARATOR.join(pending), arm_body))
+                pending = []
+        arms = stacked
         def cond(spec):
+            if _STACK_SEPARATOR in spec:
+                return " OR ".join(
+                    "OTHER" if _is_other(piece) else f"({cond(piece)})" for piece in spec.split(_STACK_SEPARATOR)
+                )
             if subject.strip().upper() == "TRUE":
                 # EVALUATE TRUE treats each WHEN clause as a Boolean
                 # condition rather than an equality against the subject.
@@ -3126,14 +3862,37 @@ class CobolParser:
             # the old reading of ALSO as alternative values invented a
             # meaning for it (audit T14).  Refuse with a diagnostic and an
             # unresolvable operand so generation fails closed.
-            if re.search(r"(?<![\w-])ALSO(?![\w-])", f"{subject} {spec}", re.IGNORECASE):
+            subjects = _split_also(subject)
+            objects = _split_also(spec)
+            if len(subjects) != len(objects) or len(subjects) > 1:
+                return also_condition(subjects, objects)
+            return object_condition(subject, spec)
+
+        def also_condition(subjects: list[str], objects: list[str]) -> str:
+            # EVALUATE a ALSO b / WHEN x ALSO y: the WHEN matches when every object matches its subject; ANY matches
+            # everything. A different number of objects than subjects is not valid COBOL (and a lone ALSO is refused).
+            refusal = ""
+            if len(subjects) != len(objects):
+                refusal = "the WHEN has a different number of objects than the EVALUATE has subjects"
+            elif any(sub.strip().upper() == "FALSE" for sub in subjects):
+                refusal = "EVALUATE FALSE is not supported"
+            elif any(re.match(r"(?i)NOT\b", obj.strip()) for obj in objects):
+                refusal = "a NOT object is not supported"
+            if refusal:
                 self._diagnostics.warning(
-                    DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                    "EVALUATE ... ALSO (multiple selection subjects/objects) "
-                    "is not supported",
-                    location="EVALUATE",
-                )
-                return f"{subject} = UNSUPPORTED-EVALUATE-ALSO"
+                    DiagnosticCode.UNSUPPORTED_CONSTRUCT, f"EVALUATE ... ALSO: {refusal}", location="EVALUATE")
+                return f"{subjects[0]} = UNSUPPORTED-EVALUATE-ALSO"
+            parts = []
+            for sub, obj in zip(subjects, objects, strict=True):
+                if obj.strip().upper() == "ANY":
+                    continue
+                if sub.strip().upper() == "TRUE":
+                    parts.append(f"({obj.strip()})")
+                else:
+                    parts.append(f"({object_condition(sub.strip(), obj.strip())})")
+            return " AND ".join(parts) if parts else "OTHER"
+
+        def object_condition(subject: str, spec: str) -> str:
             alternatives: list[str] = []
             for group in (spec,):
                 tokens = group.split()
@@ -3163,10 +3922,10 @@ class CobolParser:
             if idx >= len(arms):
                 return None
             spec, body = arms[idx]
-            if spec.upper() == "OTHER":
+            if _is_other(spec):
                 return IfStatement(condition="OTHER", then_body=body)
             condition = cond(spec)
-            if idx + 1 < len(arms) and arms[idx + 1][0].upper() == "OTHER":
+            if idx + 1 < len(arms) and _is_other(arms[idx + 1][0]):
                 return IfStatement(condition=condition, then_body=body, else_body=arms[idx + 1][1],
                                    structured_condition=self._build_condition(condition))
             nested = build(idx + 1)
@@ -3233,6 +3992,8 @@ class CobolParser:
                 )
 
         current_section = "then" if inline_else is None else "else"
+        # An IF takes one ELSE; a second ELSE at this level belongs to the IF this one is nested in
+        seen_else = inline_else is not None
 
         # A period closes a scope opened on its own line: in
         # `IF A > 1 DISPLAY "YES".` the period ends the statement, so the IF
@@ -3250,7 +4011,10 @@ class CobolParser:
                 # The IF was already closed on its own line; nothing more is in scope.
                 break
 
+            if u.startswith("ELSE") and seen_else:
+                break
             if u.startswith("ELSE"):
+                seen_else = True
                 # `ELSE` may carry its statement inline
                 # (`ELSE MOVE 9 TO WS-B`).  Skipping the whole line dropped
                 # that statement with no diagnostic.
@@ -3815,6 +4579,13 @@ class CobolParser:
         otherwise the following CALL/PERFORM/EVALUATE would be swallowed.
         """
         line = lines[start].strip()
+        no_advancing = False
+        advancing = re.search(r"\s+(?:WITH\s+)?NO\s+ADVANCING\b", line, re.IGNORECASE)
+        if advancing:
+            no_advancing = True
+            line = (line[: advancing.start()] + line[advancing.end():]).rstrip()
+            if not line.endswith(".") and lines[start].strip().endswith("."):
+                line += "."
         upper = line.upper()
 
         destination = "STDOUT"
@@ -3828,17 +4599,23 @@ class CobolParser:
         if parts_match:
             parts_str = parts_match.group(1).strip()
             self._check_display_operands(parts_str, lines[start])
-            for token in re.findall(r'"([^"]+)"|\'([^\']+)\'|([A-Z][\w-]*(?:\s*\([^()]*\))?)', parts_str, re.IGNORECASE):
+            for token in re.findall(
+                r'"([^"]+)"|\'([^\']+)\'|(' + FUNCTION_OPERAND + r')|([A-Z][\w-]*(?:\s*\([^()]*\))?)',
+                parts_str, re.IGNORECASE,
+            ):
                 if token[0]:
                     parts.append(f'"{token[0]}"')
                 elif token[1]:
                     parts.append(f"'{token[1]}'")
                 elif token[2]:
                     parts.append(token[2])
+                elif token[3]:
+                    parts.append(token[3])
 
         # Statement already terminated on the opening line — do not continue.
         if line.endswith("."):
-            return DisplayStatement(parts=tuple(parts), destination=destination), start + 1
+            return DisplayStatement(
+                parts=tuple(parts), destination=destination, no_advancing=no_advancing), start + 1
 
         # Keywords that open a new statement (or close a scope) — never
         # DISPLAY continuation. Missing CALL/PERFORM/EVALUATE here was the
@@ -3853,7 +4630,8 @@ class CobolParser:
             "SUBTRACT", "MULTIPLY", "DIVIDE", "COMPUTE", "READ", "OPEN",
             "STRING", "UNSTRING", "SET", "INITIALIZE", "WHEN",
             "AT END", "NOT AT END", "INVALID KEY", "NOT INVALID KEY",
-            "START", "REWRITE", "DELETE",
+            "START", "REWRITE", "DELETE", "CONTINUE", "EXIT", "SEARCH", "SORT", "MERGE", "INSPECT", "ACCEPT",
+            "GOBACK", "GOTO",
             # Arithmetic clause headers: a DISPLAY in an ON SIZE ERROR body
             # read the next `NOT ON SIZE ERROR` line as four operands.
             "ON SIZE ERROR", "NOT ON SIZE ERROR", "SIZE ERROR", "NOT SIZE ERROR",
@@ -3863,6 +4641,13 @@ class CobolParser:
         while i < len(lines):
             l = lines[i].strip()
             u = l.upper()
+            if u.startswith(("WITH NO ADVANCING", "NO ADVANCING")):
+                no_advancing = True
+                if l.endswith("."):
+                    i += 1
+                    break
+                i += 1
+                continue
             if u.startswith("UPON "):
                 destination = self._display_device(
                     u[len("UPON "):].strip().rstrip(".").strip(), lines[i])
@@ -3887,7 +4672,7 @@ class CobolParser:
                 break
             i += 1
 
-        return DisplayStatement(parts=tuple(parts), destination=destination), i
+        return DisplayStatement(parts=tuple(parts), destination=destination, no_advancing=no_advancing), i
 
     # GnuCOBOL 3.1.2 devices (tests/integration/test_display_upon_oracle.py).
     _DISPLAY_DEVICES = {
@@ -3911,13 +4696,52 @@ class CobolParser:
         statement on the line) became bogus data-name operands.
         """
         body = re.sub(r"(?i)\s+UPON\s+\S+\s*\.?\s*$", "", text.strip()).rstrip(".")
+        for call in re.findall(FUNCTION_OPERAND, body, re.IGNORECASE):
+            if parse_function(call) is None:
+                name = call.split("(", 1)[0].split()[-1].upper()
+                self._diagnostics.warning(
+                    DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                    f"Intrinsic function {name} (or this argument form) is not implemented by the deterministic mapper",
+                    location=name,
+                )
+        body = re.sub(FUNCTION_OPERAND, " ", body, flags=re.IGNORECASE)
         leftover = re.sub(r'"[^"]*"|\'[^\']*\'', " ", body)
+        if re.search(r"(?<![\w-])FUNCTION(?![\w-])", leftover, re.IGNORECASE):
+            # a function without an argument list (``FUNCTION RANDOM``, ``FUNCTION PI``) is not certified
+            self._diagnostics.warning(
+                DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                "An intrinsic function without an argument list is not implemented by the deterministic mapper",
+                location="FUNCTION",
+            )
         words = re.findall(r"[A-Z][\w-]*(?:\s*\([^()]*\))?", leftover, re.IGNORECASE)
         residue = re.sub(r"[A-Z][\w-]*(?:\s*\([^()]*\))?", " ", leftover, flags=re.IGNORECASE)
         if residue.replace(",", " ").strip() or any(
             w.split("(", 1)[0].strip().upper() in _STATEMENT_WORDS for w in words
         ):
             self._emit_unparsed("DISPLAY", line)
+
+    _CLAUSE_WORDS = frozenset({
+        "PIC", "PICTURE", "VALUE", "USAGE", "COMP", "COMPUTATIONAL", "BINARY", "DISPLAY", "ASCENDING",
+        "DESCENDING", "KEY", "REDEFINES", "OCCURS", "SYNC", "SYNCHRONIZED", "TIMES", "DEPENDING", "INDEXED",
+    })
+
+    @classmethod
+    def _indexed_by(cls, clauses: str) -> tuple[str, ...]:
+        """Index names of ``OCCURS n [TIMES] INDEXED BY a b`` (empty when there is no INDEXED BY)."""
+        match = re.search(r"\bINDEXED\s+BY\s+(.*)$", clauses, re.IGNORECASE | re.DOTALL)
+        if not match:
+            return ()
+        names: list[str] = []
+        for token in re.split(r"[\s,]+", match.group(1).strip()):
+            word = token.rstrip(".")
+            if not word or word.upper() in cls._CLAUSE_WORDS:
+                break
+            if not re.fullmatch(r"[A-Za-z0-9][\w-]*", word):
+                break
+            names.append(word.upper())
+            if token.endswith("."):
+                break
+        return tuple(names)
 
     def _parse_set(self, lines: list[str], start: int) -> tuple[Statement | None, int]:
         """Parse ``SET <condition-name> TO TRUE`` into IR.
@@ -3933,6 +4757,13 @@ class CobolParser:
         )
         if match:
             return SetConditionStatement(target=match.group(1).upper()), start + 1
+        index_form = re.match(
+            r"^SET\s+((?!ADDRESS\b)[A-Z0-9][\w-]*(?:[\s,]+[A-Z0-9][\w-]*)*?)\s+(TO|UP\s+BY|DOWN\s+BY)\s+"
+            r"([A-Z0-9][\w-]*)\s*\.?$", line, re.IGNORECASE)
+        if index_form and index_form.group(3).upper() not in ("TRUE", "FALSE"):
+            mode = index_form.group(2).split()[0].upper()
+            targets = tuple(t.upper() for t in re.split(r"[\s,]+", index_form.group(1)) if t)
+            return SetIndexStatement(targets=targets, mode=mode, value=index_form.group(3).upper()), start + 1
         self._diagnostics.warning(
             DiagnosticCode.UNSUPPORTED_CONSTRUCT,
             f"Skipped unsupported statement: {line[:60]}",
@@ -3940,26 +4771,43 @@ class CobolParser:
         )
         return None, start + 1
 
-    def _parse_goto(self, lines: list[str], start: int) -> tuple[GoToStatement, int]:
-        """Parse GO TO paragraph-name."""
+    def _parse_goto(self, lines: list[str], start: int) -> tuple[Any, int]:
+        """Parse GO TO paragraph-name, and ``GO TO a b c DEPENDING ON x`` (an IF chain of plain GO TOs)."""
         line = lines[start].strip()
+        next_line = lines[start + 1].strip() if start + 1 < len(lines) else ""
+        if re.search(r"(?<![\w-])DEPENDING(?![\w-])", line, re.IGNORECASE) or (
+            not line.rstrip().endswith(".")
+            and (
+                not re.fullmatch(r"GO\s*TO\s+[A-Z0-9][\w-]*", line, re.IGNORECASE)
+                or re.match(r"DEPENDING(?![\w-])", next_line, re.IGNORECASE)
+            )
+        ):
+            joined, after = self._join_arithmetic_continuation(lines, start)
+            depending = re.fullmatch(
+                r"GO\s*TO\s+((?:[A-Z0-9][\w-]*\s+)+?)DEPENDING\s+(?:ON\s+)?([A-Z][\w-]*)\s*\.?",
+                joined.strip(), re.IGNORECASE,
+            )
+            if depending is not None:
+                targets = depending.group(1).split()
+                selector = depending.group(2)
+                chain: Any = None
+                for number in range(len(targets), 0, -1):
+                    condition = f"{selector} = {number}"
+                    chain = IfStatement(
+                        condition=condition,
+                        then_body=(GoToStatement(target=targets[number - 1].upper()),),
+                        else_body=(chain,) if chain is not None else (),
+                        structured_condition=self._build_condition(condition),
+                    )
+                return chain, after
+            if re.search(r"(?<![\w-])DEPENDING(?![\w-])", joined, re.IGNORECASE):
+                return GoToStatement(target=""), after
 
-        match = re.search(r"GO\s+TO\s+(\S+)", line, re.IGNORECASE)
-        target = match.group(1).rstrip(".") if match else ""
-
-        # Diagnostic completeness: the executable jump is lowered to
-        # a comment by the mapper, so it must still carry an explicit
-        # diagnostic naming the construct — the same UNSUPPORTED_CONSTRUCT
-        # channel SORT and INSPECT use.  The verdict is unchanged (the
-        # registry already classifies GO TO UNSUPPORTED) and the mapper
-        # comment stays for traceability.
-        self._diagnostics.warning(
-            DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-            f"GO TO is not transformed: control flow is lowered to a comment "
-            f"(target {target or 'unknown'})",
-            location="GO TO",
-        )
-
+        # Only ``GO TO name`` is a certified form (control_flow.goto_plan_reasons); ``GO TO a b DEPENDING ON x``,
+        # ``GO TO.`` (altered) and other shapes get an empty target, which fails closed.  Whether the program as a
+        # whole stays inside the certified subset is decided in ``_validate_control_flow``.
+        match = re.fullmatch(r"GO\s*TO\s+([A-Z0-9][\w-]*)\s*\.?", line, re.IGNORECASE)
+        target = match.group(1).upper() if match else ""
         return GoToStatement(target=target), start + 1
 
     def _parse_initialize(self, lines: list[str], start: int) -> tuple[InitializeStatement, int]:
@@ -3999,6 +4847,222 @@ class CobolParser:
             ),
             start + 1,
         )
+
+    def _with_sqlca_fields(self, code_lines: list[str], working_storage):
+        """``EXEC SQL INCLUDE SQLCA`` brings SQLCODE and SQLSTATE into scope.
+
+        Only the two fields programs test are modelled, as standalone items (the reference's
+        ``SQLCA`` group is not); a name the program already declares is left alone.
+        """
+        if "SQLCA" not in find_sql_includes(code_lines):
+            return working_storage
+        declared = {item.name.upper() for item in working_storage}
+        wanted = [
+            line for name, line in (
+                ("SQLCODE", "01 SQLCODE PIC S9(9) COMP-5."),
+                ("SQLSTATE", "01 SQLSTATE PIC X(5)."),
+            ) if name not in declared
+        ]
+        if not wanted:
+            return working_storage
+        extra = self._parse_working_storage(["WORKING-STORAGE SECTION.", *wanted])
+        return [*working_storage, *extra]
+
+    def _parse_exec_cics(self, lines: list[str], start: int) -> tuple[None, int]:
+        """Consume one ``EXEC CICS ... END-EXEC`` region and name it.
+
+        CICS is outside the certified lane (the capability gate refuses the program);
+        this keeps the commands inside the block from being read as COBOL file verbs,
+        which produced a fabricated "no FD declares ..." error.  The region is never
+        dropped silently: a warning names the command and the lines it covered, and a
+        region with no ``END-EXEC`` or no command is an error.  END-EXEC inside a
+        literal does not close the region.
+        """
+        body = re.sub(r"^EXEC\s+CICS\b", "", lines[start].strip(), flags=re.IGNORECASE)
+        parts: list[str] = []
+        i = start
+        terminated = False
+        trailing = ""
+        while True:
+            if body.startswith("*"):  # a comment line inside the block
+                body = ""
+            end = re.search(r"\bEND-EXEC\b", _mask_literal_contents(body), re.IGNORECASE)
+            if end:
+                parts.append(body[: end.start()])
+                trailing = body[end.end():].strip().strip(".").strip()
+                terminated = True
+                i += 1
+                break
+            parts.append(body)
+            i += 1
+            if i >= len(lines):
+                break
+            body = lines[i].strip()
+        text = " ".join(p.strip() for p in parts if p.strip())
+        words = re.findall(r"[A-Za-z][A-Za-z0-9-]*", text)
+        command = words[0].upper() if words else ""
+        where = f"line {start + 1}" if i - start <= 1 else f"lines {start + 1}-{i}"
+        if not command:
+            self._diagnostics.error(
+                DiagnosticCode.PARSE_ERROR,
+                "EXEC CICS has no command", location=where)
+        elif not terminated:
+            self._diagnostics.error(
+                DiagnosticCode.PARSE_ERROR,
+                f"EXEC CICS {command} region has no END-EXEC", location=where)
+        elif trailing:
+            self._diagnostics.error(
+                DiagnosticCode.PARSE_ERROR,
+                f"EXEC CICS {command} END-EXEC is followed by statement text on the same line "
+                f"({trailing[:40]}); it is not parsed", location=where)
+        else:
+            self._diagnostics.warning(
+                DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                f"EXEC CICS {command} is not lowered: EXEC CICS is outside the certified "
+                f"deterministic Java lane ({where} skipped as one region)",
+                location=where)
+        return None, i
+
+    def _parse_exec_sql(self, lines: list[str], start: int) -> tuple[ExecSqlStatement, int]:
+        """Capture one EXEC SQL region as IR; the construct stays refused downstream."""
+        from engine.sql.extractor import parse_sql_blocks
+        from engine.transformation.exec_sql import classify, collect_region
+
+        sql, end, terminated = collect_region(lines, start)
+        facts = classify(sql)
+        block = parse_sql_blocks([sql])[0] if sql.strip() else None
+        if not terminated:
+            self._diagnostics.warning(
+                DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                "EXEC SQL region has no END-EXEC", location=f"line {start + 1}")
+        return ExecSqlStatement(
+            sql=sql, kind=facts["kind"], inputs=facts["inputs"], outputs=facts["outputs"],
+            indicators=facts["indicators"], whenever=facts["whenever"],
+            include=facts["include"], block=block, terminated=terminated), end
+
+    def _search_arm(self, lines: list[str], i: int, inline: str, sentence_line: str):
+        """Statements of one SEARCH arm: the inline text, then lines up to the next arm or END-SEARCH."""
+        body: list = []
+        if inline.strip():
+            inlined, unparsed = self._parse_inline_statements(inline)
+            body.extend(inlined)
+            for lost in unparsed:
+                self._diagnostics.warning(
+                    DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                    f"Inline SEARCH statement did not parse into IR: {lost[:60]}", location="SEARCH")
+        closed = bool(inline.strip()) and self._ends_sentence(sentence_line)
+        while (
+            not closed and i < len(lines)
+            and not lines[i].strip().upper().startswith(("WHEN ", "AT END", "END-SEARCH"))
+        ):
+            stmt, new_i = self._parse_statement(lines, i)
+            if stmt is not None:
+                body.append(stmt)
+            i = max(new_i, i + 1)
+            closed = self._ends_sentence(lines[i - 1])
+        return tuple(body), i, closed
+
+    def _parse_search(self, lines: list[str], start: int) -> tuple[SearchStatement, int]:
+        """Parse a SEARCH with its AT END and WHEN arms.
+
+        ``SEARCH ALL`` is recorded with ``is_all``; ``search_lowering`` lowers the bounded
+        equality form and refuses the other shapes by name (``reasons``).
+        """
+        header = lines[start].strip().rstrip(".")
+        match = re.match(r"^SEARCH\s+(ALL\s+)?([A-Z0-9][\w-]*)(?:\s+VARYING\s+([A-Z0-9][\w-]*))?\s*$",
+                         header, re.IGNORECASE)
+        reasons: list[str] = []
+        if match is None:
+            reasons.append("HEADER")
+            table, varying = (header.split() + ["", ""])[1], ""
+        else:
+            table, varying = match.group(2).upper(), (match.group(3) or "").upper()
+            if match.group(1) and match.group(3):
+                reasons.append("ALL_VARYING")
+        whens: list[SearchWhen] = []
+        at_end: tuple = ()
+        has_at_end = False
+        i = start + 1
+        closed = self._ends_sentence(lines[start])
+        while not closed and i < len(lines):
+            raw = lines[i].strip()
+            upper = raw.upper()
+            if upper.startswith("END-SEARCH"):
+                i += 1
+                break
+            if upper.startswith("AT END"):
+                has_at_end = True
+                body, i, closed = self._search_arm(lines, i + 1, raw[6:].rstrip("."), raw)
+                at_end = at_end + body
+            elif upper.startswith("WHEN "):
+                condition, inline = split_condition_from_inline_statements(raw[5:].rstrip(".").strip())
+                body, i, closed = self._search_arm(lines, i + 1, inline, raw)
+                whens.append(SearchWhen(
+                    condition=condition, body=body, structured_condition=self._build_condition(condition)))
+            else:
+                break
+        for reason in reasons:
+            self._diagnostics.warning(
+                DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                f"SEARCH {reason} has no certified Java mapping; the statement fails closed",
+                location=f"line {start + 1}")
+        return SearchStatement(table=table, varying=varying, whens=tuple(whens), at_end=at_end,
+                               has_at_end=has_at_end, reasons=tuple(reasons),
+                               is_all=bool(match and match.group(1))), i
+
+    def _parse_sort(self, lines: list[str], start: int) -> tuple[SortStatement, int]:
+        """Parse SORT; the statement ends at a period or at the next statement verb."""
+        from engine.transformation.sort_statement import parse_sort
+
+        full_text = lines[start].strip()
+        i = start + 1
+        while i < len(lines) and not full_text.endswith("."):
+            nxt = lines[i].strip()
+            if not nxt:
+                i += 1
+                continue
+            if _SCOPE_TERMINATOR.match(nxt) or _STRING_CONTINUATION_STOP.match(nxt.upper()):
+                break
+            full_text += " " + nxt
+            i += 1
+        sort_file, keys, using, giving, reasons = parse_sort(full_text)
+        kind = "MERGE" if full_text.lstrip().upper().startswith("MERGE") else "SORT"
+        for reason in reasons:
+            self._diagnostics.warning(
+                DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                f"{kind} {reason} has no certified Java mapping; the statement fails closed instead "
+                "of running with different semantics",
+                location=f"line {start + 1}",
+            )
+        return SortStatement(sort_file=sort_file, keys=keys, using=using, giving=giving,
+                             reasons=reasons, kind=kind), i
+
+    def _parse_inspect(self, lines: list[str], start: int) -> tuple[InspectStatement, int]:
+        """Parse INSPECT; the statement ends at a period or at the next statement verb."""
+        from engine.transformation.inspect_statement import parse_inspect
+
+        full_text = lines[start].strip()
+        i = start + 1
+        while i < len(lines) and not full_text.endswith("."):
+            nxt = lines[i].strip()
+            if not nxt:
+                i += 1
+                continue
+            if _SCOPE_TERMINATOR.match(nxt) or _STRING_CONTINUATION_STOP.match(nxt.upper()):
+                break
+            full_text += " " + nxt
+            i += 1
+        target, mode, phrases, reasons = parse_inspect(full_text)
+        for reason in reasons:
+            self._diagnostics.warning(
+                DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                f"INSPECT {reason} has no certified Java mapping; the statement fails "
+                "closed instead of running with different semantics",
+                location=f"line {start + 1}",
+            )
+        counter = phrases[0].counter if phrases else ""
+        return InspectStatement(target=target, mode=mode, counter=counter,
+                                phrases=phrases, reasons=reasons), i
 
     def _parse_accept(self, lines: list[str], start: int) -> tuple[AcceptStatement, int]:
         """Parse ACCEPT target [FROM source]."""
@@ -4535,17 +5599,11 @@ class CobolParser:
             )
             return IntrinsicCall(name=name, arguments=text)
 
-        # `**` is exponentiation, not two multiplications.  Treating it
-        # as two `*` operators produced `2 * <empty field> * 3` - a wrong
-        # numeric result with no diagnostic.  No exponentiation mapping is
-        # certified, so fail closed explicitly.
+        # `**` is exponentiation (never two multiplications). The structured builder below has no power level, so it
+        # returns a marker; COMPUTE lowers the expression text with the mapper's parser (``_parse_cobol_power``: right
+        # associative, tighter than ``* /``, looser than a unary sign) and evaluates it exactly for integer exponents.
+        # Any other consumer of the marker (and every fractional exponent) fails closed in the mapper.
         if "**" in self._mask_quoted(text):
-            self._diagnostics.warning(
-                DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                "Exponentiation (**) is not implemented by the deterministic "
-                "mapper",
-                location="COMPUTE",
-            )
             return IntrinsicCall(name="**", arguments=text)
 
         # Check for numeric literal

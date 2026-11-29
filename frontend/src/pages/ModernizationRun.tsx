@@ -5,6 +5,7 @@ import {
   SectionCard,
   ApprovalPanel,
   Badge,
+  EstatePanel,
   Button,
   VerdictDisplay,
   ValidationScope,
@@ -798,6 +799,47 @@ export function ModernizationRun({
                           <span style={{ color: tokens.colors.textMuted, fontSize: tokens.font.sizes.xs }}>
                             {job.steps.length} step{job.steps.length !== 1 ? 's' : ''}
                             {job.steps.length > 0 && `: ${job.steps.map((s) => s.program ?? s.procedure ?? s.name).join(', ')}`}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* JCL DD bindings — COBOL ASSIGN name to the step's DD statement */}
+                {(discovery.dd_bindings ?? []).length > 0 && (
+                  <div data-testid="dd-bindings">
+                    <div style={subheadingStyle}>DD Bindings ({(discovery.dd_bindings ?? []).length})</div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: tokens.spacing.xs }}>
+                      {(discovery.dd_bindings ?? []).map((b, i) => (
+                        <div key={`${b.step}-${b.ddname}-${b.file_name}-${i}`} style={itemRowStyle}>
+                          <span style={{ fontWeight: tokens.font.weights.medium }}>
+                            {b.step} · {b.ddname || b.file_name}
+                          </span>
+                          <span style={{ color: tokens.colors.textMuted, fontSize: tokens.font.sizes.xs }}>
+                            {b.status}{b.dataset ? ` → ${b.dataset}` : ''}{b.status !== 'BOUND' && b.detail ? ` (${b.detail})` : ''}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div data-testid="estate-section">
+                  <div style={subheadingStyle}>Estate</div>
+                  <EstatePanel appId={discovery.application_id} />
+                </div>
+
+                {(discovery.dataset_catalog ?? []).length > 0 && (
+                  <div data-testid="dataset-catalog">
+                    <div style={subheadingStyle}>Datasets ({(discovery.dataset_catalog ?? []).length})</div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: tokens.spacing.xs }}>
+                      {(discovery.dataset_catalog ?? []).map((d) => (
+                        <div key={d.dsn} style={itemRowStyle}>
+                          <span style={{ fontWeight: tokens.font.weights.medium }}>{d.dsn}</span>
+                          <span style={{ color: tokens.colors.textMuted, fontSize: tokens.font.sizes.xs }}>
+                            {d.kind}: {d.uses.map((u) => `${u.step} ${u.role.toLowerCase()}`).join(', ')}
+                            {d.flags.length > 0 && ` — ${d.flags.join('; ')}`}
                           </span>
                         </div>
                       ))}

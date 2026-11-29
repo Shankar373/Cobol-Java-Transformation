@@ -4,7 +4,8 @@ Owns orchestration state transitions.  Does NOT duplicate transformation
 or validation logic — it delegates to:
   - engine.transformation.application_discovery.ApplicationDiscovery
   - engine.transformation.application_generator.ApplicationGenerator
-  - engine.pipeline.UniversalModernizationPipeline (derivation of the
+  - engine.modernization.pipeline.UniversalModernizationPipeline (generation)
+  - engine.pipeline.VerticalSlicePipeline (validation; derivation of the
     verdict happens inside the engine pipeline via
     engine.verdict.derivation.derive_verdict_validated /
     derive_verdict_untrusted — nothing in api/ calls derive_verdict
@@ -37,6 +38,10 @@ Safety controls implemented here:
   * stale background workers are rejected by the store (generation check);
   * background jobs are counted against a configurable concurrency limit
     (``CONTROL_PLANE_MAX_CONCURRENT_JOBS``) so retries cannot stack;
+  * every fresh readiness assessment counts against its own concurrency
+    bound (``CONTROL_PLANE_MAX_READINESS_ASSESSMENTS``; 429 when reached)
+    so a readiness refresh can never fan out unbounded discovery, and the
+    background workers re-check the readiness gate before doing any work;
   * uploads keep their directory hierarchy, reject traversal and never
     silently overwrite a colliding path;
   * a verdict served for a run must hash-match that run's evidence manifest.
@@ -44,6 +49,7 @@ Safety controls implemented here:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -55,12 +61,14 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from api.artifact_seal import compute_generated_seal, verify_generated_seal
+from api.artifact_seal import compute_generated_seal, seal_binding_problem, verify_generated_seal
 from api.errors import (
+    ApiError,
     BusyError,
     ConflictError,
     NotFoundError,
     PersistenceCorruptionError,
+    ReadinessError,
     ServiceError,
 )
 from api.models import RunStage
@@ -71,6 +79,7 @@ from engine import docker_cli
 from engine.domain.identities import VerdictState
 from engine.pipeline import PipelineConfig, VerticalSlicePipeline
 from engine.transformation.runtime_adapters import RuntimeTargetConfig
+from engine.transformation.runtime_registry import require_certified
 
 __all__ = ["Service", "ServiceError"]
 
@@ -78,6 +87,12 @@ logger = logging.getLogger(__name__)
 
 #: Default cap on background jobs running per Service instance.
 DEFAULT_MAX_CONCURRENT_JOBS = 4
+
+#: Default cap on readiness assessments running at the same time (L14-P2, D8).
+#: A stored readiness record is free; every fresh assessment is a full
+#: discovery pass, so the expensive half is bounded separately from job
+#: slots (a worker already holds a job slot while it assesses).
+DEFAULT_MAX_READINESS_ASSESSMENTS = 4
 
 #: Upper bound for files accepted by the upload endpoints (defense in depth;
 #: the HTTP layer enforces the same limit before reading bodies).
@@ -124,6 +139,32 @@ def _revalidation_candidate(app: ApplicationRecord) -> str | None:
     return app.java_candidate_path
 
 
+def _stored_record_pairs(run: "RunRecord", key: str) -> tuple[tuple[str, str], ...]:
+    """The record the generation pipeline stored under ``key`` on ``run`` as sorted pairs (``()`` when it stored none).
+
+    Values are passed through as strings whatever they are, so a stored record that is not well formed reaches the evidence
+    validator and is refused there rather than being silently dropped."""
+    stored = ((getattr(run, "modernization_report", None) or {}).get("pipeline_report") or {}).get(key)
+    if not isinstance(stored, dict) or not stored:
+        return ()
+    return tuple(sorted((str(k), str(v)) for k, v in stored.items()))
+
+
+def _capability_pairs(run: "RunRecord") -> tuple[tuple[str, str], ...]:
+    """The Layer 7 capability record stored on ``run`` (see ``_stored_record_pairs``)."""
+    return _stored_record_pairs(run, "capability_record")
+
+
+def _generation_pairs(run: "RunRecord") -> tuple[tuple[str, str], ...]:
+    """The Layer 9 Java generation record stored on ``run`` (see ``_stored_record_pairs``)."""
+    return _stored_record_pairs(run, "generation_record")
+
+
+def _plan_pairs(run: "RunRecord") -> tuple[tuple[str, str], ...]:
+    """The Layer 8 transformation-plan record stored on ``run`` (see ``_stored_record_pairs``)."""
+    return _stored_record_pairs(run, "plan_record")
+
+
 def _cleanup_temp_dir(path: str | Path | None) -> None:
     """Best-effort cleanup of a temporary directory.
 
@@ -162,6 +203,22 @@ def _job_limit() -> int:
             DEFAULT_MAX_CONCURRENT_JOBS,
         )
         return DEFAULT_MAX_CONCURRENT_JOBS
+
+
+def _assessment_limit() -> int:
+    """Effective concurrent readiness-assessment limit (env read per call so it is testable)."""
+    raw = os.environ.get("CONTROL_PLANE_MAX_READINESS_ASSESSMENTS")
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_READINESS_ASSESSMENTS
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        logger.warning(
+            "Invalid CONTROL_PLANE_MAX_READINESS_ASSESSMENTS=%r; using %d",
+            raw,
+            DEFAULT_MAX_READINESS_ASSESSMENTS,
+        )
+        return DEFAULT_MAX_READINESS_ASSESSMENTS
 
 
 def _public_run_error(exc: BaseException, run_id: str) -> str:
@@ -363,6 +420,7 @@ def _proof_payload(
     runtime,
     jcl_status: str,
     extra_dependencies: tuple = (),
+    jcl_verification: tuple = (),
 ) -> dict:
     """Assemble the auditable integrated-proof payload.
 
@@ -385,6 +443,7 @@ def _proof_payload(
         runtime,
         extra_dependencies=extra_dependencies,
         jcl_status=jcl_status,
+        jcl_verification=tuple(jcl_verification),
     )
     central_status, reasons = evaluate_central_status(
         ledger,
@@ -452,6 +511,8 @@ class Service:
         self._store = store
         self._jobs_lock = threading.Lock()
         self._active_jobs = 0
+        self._assessments_lock = threading.Lock()
+        self._active_assessments = 0
 
     # -- background job slots ------------------------------------------------
 
@@ -490,6 +551,30 @@ class Service:
         with self._jobs_lock:
             return self._active_jobs, _job_limit()
 
+    # -- readiness assessment permits ----------------------------------------
+
+    def _acquire_assessment(self) -> None:
+        """Reserve the right to run one fresh readiness assessment or fail fast with ``BusyError`` (429).
+
+        A stored readiness record is free and never takes a permit; only a
+        fresh assessment (a full discovery pass) does, so the common polling
+        path is unaffected while ``?refresh=true``, a changed tree and the
+        ingest gate are bounded against an unbounded discovery fan-out (D8).
+        """
+        limit = _assessment_limit()
+        with self._assessments_lock:
+            if self._active_assessments >= limit:
+                raise BusyError(
+                    f"Concurrent readiness assessment limit reached"
+                    f" ({limit}); retry after the running assessment"
+                    " completes"
+                )
+            self._active_assessments += 1
+
+    def _release_assessment(self) -> None:
+        with self._assessments_lock:
+            self._active_assessments -= 1
+
     # -- applications -------------------------------------------------------
 
     def create_application(
@@ -498,10 +583,13 @@ class Service:
         description: str,
         workload_id: str,
         java_entrypoint: str,
-        target_runtime: str = "spring_boot",
+        target_runtime: str,
     ) -> ApplicationRecord:
         try:
             RuntimeTargetConfig(target_runtime=target_runtime)
+            # New applications may only pick a certified runtime (an
+            # existing application keeps whatever it was created with).
+            require_certified(target_runtime)
         except ValueError as exc:
             raise ServiceError(str(exc)) from exc
         app_id = f"app-{uuid.uuid4().hex[:12]}"
@@ -514,6 +602,122 @@ class Service:
             target_runtime=target_runtime,
         )
         return self._store.add_application(record)
+
+    def readiness_for(self, source_path: str, label: str, *, refresh: bool = False) -> dict:
+        """Discovery readiness of ``source_path``: the stored record while the tree is unchanged, otherwise a fresh assessment."""
+        from api import readiness as readiness_module
+
+        path = Path(source_path)
+        current = readiness_module.fingerprint(path) if path.is_dir() else ""
+        stored = None if refresh else self._store.get_readiness(source_path)
+        if stored is not None and stored[0] == current:
+            return stored[1]
+        if not path.is_dir():
+            record = readiness_module.blocked_record(
+                "SOURCE_MISSING", "the application's source directory no longer exists")
+        else:
+            # One fresh assessment at a time per permit (L14-P2): discovery is
+            # the expensive half of readiness, and a refused caller gets the
+            # typed 429 instead of silently starting more discovery work.
+            self._acquire_assessment()
+            try:
+                record = readiness_module.assess_workspace(path, label)
+            finally:
+                self._release_assessment()
+        if not readiness_module.is_transient(record):
+            self._store.put_readiness(source_path, current, record)
+        return record
+
+    def _engine_wiring(self, source: str | None, label: str):
+        """Discovery facts for the engine, as plain data: ``(library_orders, dialect_profiles)`` of ``source``'s
+        readiness record (the record the readiness gate already assessed; no second discovery pass).  Both empty when
+        there is no source, so the engine keeps its existing behaviour."""
+        from api import readiness as readiness_module
+
+        if not source:
+            return (), ()
+        return readiness_module.engine_wiring(self.readiness_for(source, label))
+
+    def _graph_lineage(self, source: str | None, label: str) -> tuple[tuple[str, str], ...]:
+        """``graph_traceability`` pairs of ``source``'s readiness record (``()`` without a source or a graph id)."""
+        from api import readiness as readiness_module
+
+        if not source:
+            return ()
+        return readiness_module.graph_lineage(self.readiness_for(source, label))
+
+    def _document_lineage(self, source: str | None, label: str):
+        """``(semantic_facts, application_ir)`` pairs of ``source`` (both ``()`` without a source, or when the facts cannot
+        be built whole): one facts document, and the Application IR projected from it."""
+        from api import readiness as readiness_module
+
+        if not source:
+            return (), ()
+        return readiness_module.document_lineage(source, self.readiness_for(source, label))
+
+    def stored_readiness(self, app_id: str) -> dict | None:
+        """The stored readiness record of the application's current source, if one exists (no assessment is run)."""
+        path = self.get_application(app_id).cobol_source_path
+        found = self._store.get_readiness(path) if path else None
+        return found[1] if found else None
+
+    def application_readiness(self, app_id: str, *, refresh: bool = False) -> dict:
+        from api import readiness as readiness_module
+
+        app = self.get_application(app_id)
+        if not app.cobol_source_path:
+            raise ServiceError("No COBOL source uploaded for this application")
+        return readiness_module.public(self.readiness_for(app.cobol_source_path, app.name, refresh=refresh))
+
+    def _require_ready(self, source_path: str, label: str) -> dict:
+        """The readiness gate every modernization entry point passes: a blocked source tree never starts a run."""
+        from api import readiness as readiness_module
+
+        record = self.readiness_for(source_path, label)
+        if not record.get("allowed"):
+            raise ReadinessError(readiness_module.refusal_message(record))
+        self._enforce_source_pin(source_path, record)
+        return record
+
+    def _enforce_source_pin(self, source_path: str, record: dict) -> None:
+        """B3: the source must still be the tree that was ingested, sealed in a checkpoint and described by its blueprint."""
+        from api.discovery_routes import get_service as discovery_service
+        from api.source_pin import enforce_pin
+
+        enforce_pin(self._store, discovery_service().store, source_path, record)
+
+    def _pin_ingested_source(self, workspace: Path, *, origin_kind: str, origin_ref: str, origin_checkpoint_id: str = "") -> None:
+        """B2: bind the freshly assessed workspace to its checkpoint, blueprint and origin (upload hash or commit)."""
+        from api.source_pin import build_pin
+
+        found = self._store.get_readiness(str(workspace))
+        record = found[1] if found else {}
+        self._store.put_pin(str(workspace), build_pin(
+            workspace, record, origin_kind=origin_kind, origin_ref=origin_ref, origin_checkpoint_id=origin_checkpoint_id))
+
+    def source_binding(self, app_id: str) -> dict[str, str]:
+        """``checkpoint_id`` and ``blueprint_id`` the application's source is pinned to (empty strings when it is not pinned)."""
+        app = self.get_application(app_id)
+        pin = self._store.get_pin(app.cobol_source_path) if app.cobol_source_path else None
+        return {"checkpoint_id": str((pin or {}).get("checkpoint_id") or ""), "blueprint_id": str((pin or {}).get("blueprint_id") or "")}
+
+    def application_blueprint(self, app_id: str) -> dict:
+        """The verified Application Blueprint the application's source is pinned to (readable even for a BLOCKED source)."""
+        from api.discovery_routes import get_service as discovery_service
+        from api.source_pin import load_blueprint
+
+        app = self.get_application(app_id)
+        pin = self._store.get_pin(app.cobol_source_path) if app.cobol_source_path else None
+        if pin is None or not pin.get("blueprint_id"):
+            raise NotFoundError("No application blueprint exists for this application; ingest its source")
+        return load_blueprint(discovery_service().store, pin)
+
+    def require_source_ready(self, app_id: str) -> dict:
+        """Readiness gate for consumers of an application's ingested source other than ``modernize`` (e.g. VSAM migration)."""
+        app = self.get_application(app_id)
+        if app.cobol_source_path is None:
+            raise NotFoundError("No source has been ingested for this application")
+        return self._require_ready(app.cobol_source_path, app.name)
 
     def get_application(self, app_id: str) -> ApplicationRecord:
         rec = self._store.get_application(app_id)
@@ -560,7 +764,7 @@ class Service:
         Detects the application name from the ZIP and updates the record
         if the current name is the generic placeholder.
         """
-        from api.ingestion import ingest_zip, discover_application
+        from api.ingestion import ingest_zip
         from api.name_derivation import derive_application_name_from_zip_bytes
 
         app = self.get_application(app_id)
@@ -572,6 +776,16 @@ class Service:
 
         # 1. Extract ZIP to workspace
         workspace = ingest_zip(data, app_id)
+
+        return self._adopt_workspace(
+            app_id, app, workspace, detected_name, top_entries,
+            origin_kind="zip", origin_ref=hashlib.sha256(data).hexdigest())
+
+    def _adopt_workspace(self, app_id: str, app: ApplicationRecord, workspace: Path, detected_name: str,
+                         top_entries: list[str], *, origin_kind: str, origin_ref: str,
+                         origin_checkpoint_id: str = "") -> dict:
+        """Discover, assess, pin and adopt a freshly materialized workspace as the application's source (ZIP and Git share this)."""
+        from api.ingestion import discover_application
 
         try:
             # 3. Run application discovery from the workspace root so that
@@ -588,7 +802,6 @@ class Service:
             # orphan temp dir, never data loss).
             previous = app.cobol_source_path
             updates: dict[str, object] = {"cobol_source_path": str(workspace)}
-            app.cobol_source_path = str(workspace)
 
             if detected_name and detected_name != "application":
                 # If the user didn't provide a meaningful name (empty or generic),
@@ -604,17 +817,70 @@ class Service:
                         app.name = self._store.unique_name(app.name)
                         updates["name"] = app.name
 
+            # Readiness is assessed BEFORE the record points at the new
+            # workspace and the previous source is deleted (L14-P3): an
+            # assessment failure (e.g. the L14-P2 429) must leave the
+            # application on its previous source instead of naming a
+            # directory the failure handler is about to delete.
+            from api import readiness as readiness_module
+
+            readiness = readiness_module.public(
+                self.readiness_for(str(workspace), app.name, refresh=True))
+            self._pin_ingested_source(workspace, origin_kind=origin_kind, origin_ref=origin_ref,
+                                      origin_checkpoint_id=origin_checkpoint_id)
+
+            app.cobol_source_path = str(workspace)
             self._store.update_application_fields(app_id, **updates)
             if previous:
                 _cleanup_temp_dir(previous)
 
             result = discovery.to_dict()
+            result["readiness"] = readiness
             result["detected_name"] = detected_name
             result["top_level_entries"] = top_entries
             return result
         except Exception:
-            # Clean up workspace on failure
+            # Clean up the NEW workspace only; the record still names the
+            # previous source (it was never touched), so a failed write
+            # never destroys the good source.
             _cleanup_temp_dir(workspace)
+            raise
+
+    def ingest_application_git(self, app_id: str, url: str, ref: str | None) -> dict:
+        """Ingest a Git source pinned to one commit under a job slot (the Git twin of :meth:`ingest_application`)."""
+        self._refuse_while_run_active(app_id, "re-ingest the application")
+        self._acquire_job_slot()
+        try:
+            return self._ingest_application_git(app_id, url, ref)
+        finally:
+            with self._jobs_lock:
+                self._active_jobs -= 1
+
+    def _discover_git(self, url: str, ref: str | None):
+        """Discovery over a remote Git source under the operator's network policy (the seam tests replace)."""
+        from api.discovery_routes import get_service as discovery_service
+        from enterprise.discovery.discover import DiscoveryRequest, discover
+
+        service = discovery_service()
+        return discover(DiscoveryRequest("git", url, ref=ref or None, allow_ssh=False, network_policy=service.network_policy),
+                        service.store, limits=service.limits)
+
+    def _ingest_application_git(self, app_id: str, url: str, ref: str | None) -> dict:
+        from api.discovery_routes import get_service as discovery_service
+        from api.source_pin import materialize_checkpoint, repository_name
+
+        app = self.get_application(app_id)
+        result = self._discover_git(url, ref)
+        service = discovery_service()
+        service.register_result(result, kind="git", label=app.name)
+        workspace = new_workspace(prefix=f"ingest-{app_id}-")
+        try:
+            top_entries = materialize_checkpoint(service.store, result.checkpoint.checkpoint_id, workspace)
+            return self._adopt_workspace(
+                app_id, app, workspace, repository_name(url), top_entries, origin_kind="git",
+                origin_ref=result.checkpoint.commit or "", origin_checkpoint_id=result.checkpoint.checkpoint_id)
+        except BaseException:
+            _cleanup_temp_dir(workspace)  # a no-op once _adopt_workspace already removed it; never touches the previous source
             raise
 
     # -- uploads -------------------------------------------------------------
@@ -779,6 +1045,9 @@ class Service:
             uploaded_source=app.cobol_source_path or "",
         )
 
+        # Discovery gate: incomplete or unassessable source never starts a run (BLOCKED -> 409 with the missing items).
+        self._require_ready(app.cobol_source_path, app.name)
+
         self._acquire_job_slot()
 
         run_id = f"run-{uuid.uuid4().hex[:12]}"
@@ -874,6 +1143,26 @@ class Service:
             self._finish_failed(run, f"Application {app_id!r} not found")
             return
 
+        # The gate is re-checked where the work happens (L14-P1): between the
+        # request and this worker the tree may have changed or disappeared
+        # (the re-ingest race the entry gate cannot see), and a blocked tree
+        # must fail the run with the readiness refusal before any generation
+        # work starts.
+        source = self._run_source(run, app)
+        if source is not None:
+            try:
+                self._require_ready(source, app.name)
+            except ApiError as exc:
+                logger.warning(
+                    "Background modernize %s refused by the readiness gate: %s",
+                    run_id,
+                    exc,
+                    extra={"event": "run.readiness_refused", "run_id": run_id,
+                           "application_id": app_id},
+                )
+                self._finish_failed(run, str(exc))
+                return
+
         self._snapshot_discovery(run, app)
 
         try:
@@ -897,11 +1186,9 @@ class Service:
                     expected_generation=run.validation_generation,
                 )
 
-            adapter = None
-            if not use_uploaded_candidate:
-                from engine.candidate.factory import candidate_adapter_for_target
-
-                adapter = candidate_adapter_for_target(app.target_runtime)
+            adapter = self._candidate_adapter(
+                app, build_project=not use_uploaded_candidate
+            )
             self._run_validation(app, run, java_dir, entrypoint, adapter)
 
             # Terminal state is set here; VALIDATING_EVIDENCE itself is
@@ -1028,6 +1315,8 @@ class Service:
         # The run's own source and bundle (audit F7), checked BEFORE the
         # reset so a run that can no longer be revalidated keeps its result.
         source, _candidate = self._revalidation_target(run, app)
+        if source:
+            self._require_ready(source, app.name)
 
         # Resolve the contract BEFORE resetting the run so an unusable
         # workload cannot destroy the terminal result.
@@ -1105,13 +1394,16 @@ class Service:
 
         try:
             _source, candidate_path = self._revalidation_target(run, app)
+            # Same gate re-check as the modernize worker (L14-P1): the tree
+            # may have become blocked since the request passed the gate; a
+            # blocked tree never reaches validation.  ReadinessError is an
+            # ApiError, so the except below records the refusal verbatim.
+            self._require_ready(_source, app.name)
             candidate_dir = Path(candidate_path)
             entrypoint = self._revalidation_entrypoint(run, app, candidate_dir)
-            adapter = None
-            if (candidate_dir / "pom.xml").exists():
-                from engine.candidate.factory import candidate_adapter_for_target
-
-                adapter = candidate_adapter_for_target(app.target_runtime)
+            adapter = self._candidate_adapter(
+                app, build_project=(candidate_dir / "pom.xml").exists()
+            )
             self._run_validation(
                 app, run, candidate_dir, entrypoint, adapter
             )
@@ -1134,6 +1426,20 @@ class Service:
         self._persist_final(run)
 
     # -- internal -----------------------------------------------------------
+
+    @staticmethod
+    def _candidate_adapter(app: ApplicationRecord, *, build_project: bool):
+        """The candidate build/execute adapter for the application's runtime.
+
+        ``None`` selects the default lane inside ``_run_validation`` (an
+        uploaded Java tree without a Maven project is run directly). One
+        place for both the modernize and the revalidate path.
+        """
+        if not build_project:
+            return None
+        from engine.candidate.factory import candidate_adapter_for_target
+
+        return candidate_adapter_for_target(app.target_runtime)
 
     @staticmethod
     def _run_source(run: RunRecord, app: ApplicationRecord) -> str | None:
@@ -1270,13 +1576,18 @@ class Service:
         called = {
             _key(str(edge.get("target", "")))
             for edge in discovery.call_dependencies
-            if edge.get("target")
-        }
+            if edge.get("target") and _key(str(edge.get("caller", ""))) != _key(str(edge["target"]))
+        }  # a self-CALL does not make a program non-root: the same rule as engine.transformation.entrypoint
         roots = [pid for pid in program_ids if _key(pid) not in called]
         if len(roots) == 1:
             return roots[0]
 
-        return declared
+        # Discovery succeeded and proves no single entry.  The placeholder
+        # default ("Main") was never a request, so it is not forwarded as one:
+        # the generator then reports the real ambiguity instead of "Main
+        # matches no program".  An explicit non-placeholder value is forwarded
+        # and refused by name (G-15).
+        return "" if declared.lower() == "main" else declared
 
     def _generate_application(
         self,
@@ -1313,7 +1624,9 @@ class Service:
         # Retried: one slow probe must not turn into an UNAVAILABLE plan.
         docker_available = docker_cli.docker_available_with_retry()
 
+        library_orders, _profiles = self._engine_wiring(self._run_source(run, app), app.name)
         pipeline_config = ModernizationConfig(
+            library_orders=library_orders,
             source_dir=self._run_source(run, app),
             output_dir=output_dir,
             application_id=app.id,
@@ -1459,6 +1772,7 @@ class Service:
         run.certification_contract = contract.contract_id
         workload_def = contract.workload
 
+        lineage = self._document_lineage(source, app.name)
         config = PipelineConfig(
             workload_id=app.workload_id,
             cobol_source_path=source,
@@ -1469,6 +1783,13 @@ class Service:
             # Same resolution the Spring Boot assembly used, so the oracle
             # runs the program the candidate enters (or refuses).
             oracle_entry_program=self._resolve_entry_program(app, source) or None,
+            dialect_profiles=self._engine_wiring(source, app.name)[1],
+            graph_traceability=self._graph_lineage(source, app.name),
+            semantic_facts=lineage[0],
+            application_ir=lineage[1],
+            capability_analysis=_capability_pairs(run),
+            transformation_plan=_plan_pairs(run),
+            java_generation=_generation_pairs(run),
         )
 
         phase_to_stage = {
@@ -1506,6 +1827,7 @@ class Service:
         # UniversalModernizationPipeline report are both already available;
         # revalidation re-persists here so a refreshed verdict never leaves
         # a stale proof behind.
+        self._run_job_lane(app, run, java_dir)
         self._persist_integrated_proof(app, run, result)
 
         # Re-seal after validation: build/execution run inside this phase
@@ -1524,6 +1846,36 @@ class Service:
         run.generated_seal = seal
 
         self._store.update_run(run)
+
+    def _run_job_lane(self, app: ApplicationRecord, run: RunRecord, java_dir: Path) -> None:
+        """Execute the generated JCL job runners against the GnuCOBOL reference run (roadmap unit 40).
+
+        Stores ``run.modernization_report["jcl_verification"]``: one record per job. The lane never fails the run; a
+        job it cannot run is ``UNAVAILABLE`` with the reason, and the integrated proof keeps the JCL entry unproven.
+        """
+        from engine.jcl.assembly import JobAssembly
+        from engine.jcl.job_lane import verify_jobs
+
+        run_report = run.modernization_report or {}
+        records = ((run_report.get("pipeline_report") or {}).get("assembly") or {}).get("jcl_jobs") or ()
+        source = self._run_source(run, app)
+        if not records or not source:
+            run_report.pop("jcl_verification", None)
+            run.modernization_report = run_report
+            return
+        assemblies = tuple(
+            JobAssembly(
+                job=str(r.get("job", "")), runner_class=str(r.get("runner_class", "")),
+                refusals=tuple(r.get("refusals") or ()), source=str(r.get("source", "")))
+            for r in records
+        )
+        try:
+            results = verify_jobs(source, java_dir, assemblies)
+        except Exception:  # noqa: BLE001 - the lane withholds proof, never fails the validation
+            logger.exception("JCL job lane failed for run %s", run.id)
+            results = ()
+        run_report["jcl_verification"] = [r.to_dict() for r in results]
+        run.modernization_report = run_report
 
     def _persist_integrated_proof(
         self,
@@ -1552,6 +1904,7 @@ class Service:
             runtime_evidence_from_result(result),
             jcl_status,
             extra_dependencies=_external_dependency_entries_for_source(source),
+            jcl_verification=tuple(run_report.get("jcl_verification") or ()),
         )
         run_report["integrated_proof"] = proof
         # Bind the proof to the validation generation it was computed under:
@@ -1740,6 +2093,12 @@ class Service:
             )
         self._check_evidence_verdict_consistency(run)
         self._require_valid_evidence(run)
+        manifest = run.evidence_manifest
+        if manifest is not None and run.generated_seal:
+            problem = seal_binding_problem(
+                run.generated_seal, manifest.java_generation, manifest.build_artifact)
+            if problem:
+                raise ConflictError(f"Run {run.id!r} cannot be {action}: {problem}")
 
     def approval_history(self, run_id: str) -> list[dict]:
         """Append-only approval trail of a run (decisions and resets)."""
@@ -1820,6 +2179,46 @@ class Service:
             }
             for c in run.evidence_manifest.comparison_evidence
         ]
+
+    def get_validation_summary(self, run_id: str) -> dict:
+        """Return the deterministic validation summary for a run.
+
+        Derived by ``engine.verification.validation_summary`` only from the
+        gated verdict and comparisons, the candidate's execution evidence and
+        the stored report; a run with no verdict yet raises ``NotFoundError``.
+        """
+        from engine.verification.validation_summary import build_validation_summary
+
+        run = self.get_run(run_id)
+        if run.verdict is None:
+            raise NotFoundError("No verdict available for this run")
+        verdict = self.get_verdict(run_id)
+        verdict["comparisons"] = self.get_comparisons(run_id)
+        evidence: dict | None = None
+        manifest = run.evidence_manifest
+        if manifest is not None:
+            evidence = {
+                "execution_evidence": [
+                    {
+                        "runtime_id": e.runtime_id,
+                        "execution_phase": e.execution_phase,
+                        "termination_status": e.termination_status,
+                        "exit_code": e.exit_code,
+                    }
+                    for e in manifest.execution_evidence
+                ],
+                "environment_identities": [
+                    {"runtime_id": env.runtime_id, "java_version": env.java_version}
+                    for env in manifest.environment_identities
+                ],
+            }
+        try:
+            report: dict | None = self.get_run_report(run_id)
+        except NotFoundError:
+            report = None
+        return build_validation_summary(
+            run_id=run.id, verdict=verdict, evidence=evidence, report=report,
+        )
 
     def list_applications(self) -> list[ApplicationRecord]:
         """Return all applications ordered by creation time."""
@@ -1904,6 +2303,7 @@ class Service:
             runtime,
             jcl_status,
             extra_dependencies=_external_dependency_entries_for_source(source),
+            jcl_verification=tuple(run_report.get("jcl_verification") or ()),
         )
 
     def get_run_report(self, run_id: str) -> dict:

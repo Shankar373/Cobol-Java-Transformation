@@ -25,6 +25,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+
+from tests.common import MINIMAL_COBOL, MINIMAL_COBOL_TEXT  # noqa: F401
 from fastapi.testclient import TestClient
 
 from api.app import app
@@ -50,7 +52,7 @@ def _reset_store():
 
 def _create_app(name: str, workload_id: str = "wl-upload-safety") -> str:
     resp = client.post(
-        "/applications", json={"name": name, "workload_id": workload_id}
+        "/applications", json={ "target_runtime": "spring_boot","name": name, "workload_id": workload_id}
     )
     assert resp.status_code == 201, resp.text
     return resp.json()["id"]
@@ -308,7 +310,7 @@ class TestUploadLimits:
 
         resp = client.post(
             "/applications",
-            json={"name": "json-too-big", "workload_id": "wl-upload-safety"},
+            json={ "target_runtime": "spring_boot","name": "json-too-big", "workload_id": "wl-upload-safety"},
         )
 
         assert resp.status_code == 413
@@ -375,7 +377,7 @@ class TestJobConcurrencyLimit:
         app_b = _create_app("slot-b")
         app_c = _create_app("slot-c")
         for app_id in (app_a, app_b, app_c):
-            assert _upload(app_id, [("A.cob", b"A")]).status_code == 201
+            assert _upload(app_id, [("A.cob", MINIMAL_COBOL)]).status_code == 201
 
         with patch.object(Service, "_modernize_background", worker):
             first = client.post(f"/applications/{app_a}/modernize")
@@ -401,7 +403,7 @@ class TestJobConcurrencyLimit:
 
         monkeypatch.setenv("CONTROL_PLANE_MAX_CONCURRENT_JOBS", "1")
         app_id = _create_app("exploding-worker")
-        assert _upload(app_id, [("A.cob", b"A")]).status_code == 201
+        assert _upload(app_id, [("A.cob", MINIMAL_COBOL)]).status_code == 201
 
         def explode(self_svc, app_id_arg, run_id, *args, **kwargs):
             # Real workers fail the run before propagating; emulate that so
@@ -483,12 +485,12 @@ class TestUnknownResourcesAre404:
             resp = client.request(method, path)
             assert resp.status_code == 404, f"{method} {path} -> {resp.status_code}"
 
-        upload = _upload("app-ghost", [("A.cob", b"A")])
+        upload = _upload("app-ghost", [("A.cob", MINIMAL_COBOL)])
         assert upload.status_code == 404
 
     def test_download_without_generated_artifact_is_404(self):
         app_id = _create_app("no-artifact")
-        _upload(app_id, [("A.cob", b"A")])
+        _upload(app_id, [("A.cob", MINIMAL_COBOL)])
         with patch.object(Service, "_modernize_background", lambda *a, **k: None):
             run_id = client.post(f"/applications/{app_id}/modernize").json()["run_id"]
 
@@ -539,7 +541,7 @@ def test_uploaded_candidate_disabled_in_production(monkeypatch):
     monkeypatch.setenv("CONTROL_PLANE_API_TOKEN", "x" * 40)
     headers = {"Authorization": "Bearer " + "x" * 40}
 
-    resp = client.post("/applications", json={"name": "prod-gate-a2", "workload_id": "wl-upload-safety"}, headers=headers)
+    resp = client.post("/applications", json={ "target_runtime": "spring_boot","name": "prod-gate-a2", "workload_id": "wl-upload-safety"}, headers=headers)
     assert resp.status_code == 201, resp.text
     app_id = resp.json()["id"]
 
@@ -584,7 +586,7 @@ def _production(monkeypatch) -> dict[str, str]:
 def test_candidate_upload_disabled_in_production(monkeypatch):
     headers = _production(monkeypatch)
     resp = client.post(
-        "/applications", json={"name": "prod-gate-f1", "workload_id": "wl-f1"},
+        "/applications", json={ "target_runtime": "spring_boot","name": "prod-gate-f1", "workload_id": "wl-f1"},
         headers=headers,
     )
     assert resp.status_code == 201, resp.text
@@ -612,7 +614,7 @@ def test_revalidate_never_uses_uploaded_candidate_in_production(
     cobol.mkdir()
     java = tmp_path / "java"
     java.mkdir()
-    store.add_application(ApplicationRecord(
+    store.add_application(ApplicationRecord( target_runtime="spring_boot",
         id=app_id, name="f1-" + suffix, workload_id="wl-f1",
         description="", java_entrypoint="",
         cobol_source_path=str(cobol), java_candidate_path=str(java),

@@ -64,10 +64,10 @@ class TestSandboxStagingTopology:
         text = _read(COMPOSE)
         assert "privileged: true" not in text
         assert "network_mode:" not in text
-        # Every service starts from an empty capability set; only nginx
+        # Every service (api, sandbox-worker, nginx) starts from an empty capability set; only nginx
         # adds back what its master process needs (fewer than Docker's
         # default set), and the API adds nothing.
-        assert text.count("cap_drop:\n      - ALL") == 2
+        assert text.count("cap_drop:\n      - ALL") == 3
         added = []
         lines = text.splitlines()
         for i, line in enumerate(lines):

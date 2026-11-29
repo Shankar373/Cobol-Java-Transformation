@@ -255,7 +255,7 @@ _READ_ONLY_STATEMENTS = frozenset({
     "DisplayStatement", "IfStatement", "PerformStatement", "OpenStatement",
     "CloseStatement", "DeleteStatement", "StartStatement", "GoToStatement",
     "StopRunStatement", "ExitProgramStatement", "GobackStatement",
-    "ExitStatement", "ContinueStatement", "SqlStatement",
+    "ExitStatement", "ContinueStatement", "SqlStatement", "ExitPerformStatement",
 })
 
 
@@ -302,6 +302,14 @@ def write_targets(stmt: object) -> tuple[str, ...]:
         return _names(get("target"), get("remainder"))
     if name == "InitializeStatement":
         return _names(get("targets"))
+    if name == "SortStatement":
+        return ()  # files, never data items
+    if name == "SetIndexStatement":
+        return _names(get("targets"))
+    if name == "SearchStatement":
+        return _names(get("varying"))
+    if name == "InspectStatement":
+        return _names(get("target"), get("counter"))
     if name == "StringStatement":
         return _names(get("target"), get("pointer"))
     if name == "UnstringStatement":

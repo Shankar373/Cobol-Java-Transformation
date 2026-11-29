@@ -124,11 +124,11 @@ def _expect_bool(value: object, where: str) -> bool:
     return value
 
 
-def _opt_str(payload: dict, key: str) -> str | None:
+def _opt_str(payload: dict, key: str, *, allow_empty: bool = False) -> str | None:
     value = payload.get(key)
     if value is None:
         return None
-    return _expect_str(value, key)
+    return _expect_str(value, key, allow_empty=allow_empty)
 
 
 def _hash(payload: dict, key: str, where: str | None = None) -> ContentHash:
@@ -247,13 +247,23 @@ def _candidate_to_dict(candidate: CandidateIdentity) -> dict:
 
 
 def _oracle_to_dict(oracle: OracleIdentity) -> dict:
-    return {
+    payload = {
         "oracle_id": oracle.oracle_id,
         "image_digest": oracle.image_digest,
         "compiler_version": oracle.compiler_version,
         "preprocessor_version": oracle.preprocessor_version,
         "base_image": oracle.base_image,
     }
+    # Layer 4 (acceptance criterion 10): recorded beside the identity only when
+    # observed, so a payload without them serialises exactly as it always did.
+    for key, value in (
+        ("std", oracle.std),
+        ("format_flag", oracle.format_flag),
+        ("profile_id", oracle.profile_id),
+    ):
+        if value is not None:
+            payload[key] = value
+    return payload
 
 
 def encode_evidence_manifest(manifest: EvidenceManifest) -> bytes:
@@ -347,6 +357,22 @@ def encode_evidence_manifest(manifest: EvidenceManifest) -> bytes:
             str(manifest.sealed_hash) if manifest.sealed_hash is not None else None
         ),
     }
+    if manifest.graph_traceability:
+        payload["graph_traceability"] = dict(manifest.graph_traceability)
+    if manifest.dialect_profiles:
+        payload["dialect_profiles"] = dict(manifest.dialect_profiles)
+    if manifest.semantic_facts:
+        payload["semantic_facts"] = dict(manifest.semantic_facts)
+    if manifest.application_ir:
+        payload["application_ir"] = dict(manifest.application_ir)
+    if manifest.capability_analysis:
+        payload["capability_analysis"] = dict(manifest.capability_analysis)
+    if manifest.transformation_plan:
+        payload["transformation_plan"] = dict(manifest.transformation_plan)
+    if manifest.java_generation:
+        payload["java_generation"] = dict(manifest.java_generation)
+    if manifest.build_artifact:
+        payload["build_artifact"] = dict(manifest.build_artifact)
     return _encode_envelope(SCHEMA_EVIDENCE, payload)
 
 
@@ -519,6 +545,20 @@ def _decode_verdict_evidence(raw: object) -> VerdictEvidence | None:
     )
 
 
+def _decode_string_map(raw: object, name: str) -> tuple[tuple[str, str], ...]:
+    if raw is None:
+        return ()
+    items = _expect_dict(raw, name)
+    for key, value in items.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            _fail(f"{name} must map strings")
+    return tuple(sorted(items.items()))
+
+
+def _decode_graph_traceability(raw: object) -> tuple[tuple[str, str], ...]:
+    return _decode_string_map(raw, "graph_traceability")
+
+
 def decode_evidence_manifest(raw: object) -> EvidenceManifest | None:
     """Decode and seal-verify a persisted evidence manifest.
 
@@ -635,6 +675,15 @@ def decode_evidence_manifest(raw: object) -> EvidenceManifest | None:
                 ),
                 preprocessor_version=_opt_str(oracle_raw, "preprocessor_version"),
                 base_image=_opt_str(oracle_raw, "base_image"),
+                # Layer 4 (acceptance criterion 10): absent in payloads written
+                # before the layer existed, observed values after it.
+                std=_opt_str(oracle_raw, "std"),
+                # ``""`` is an observation, not a corruption: it records that a
+                # compile was attempted and no format flag was passed (the
+                # fixed-format default applied).  Absent still means no compile
+                # was observed at all.
+                format_flag=_opt_str(oracle_raw, "format_flag", allow_empty=True),
+                profile_id=_opt_str(oracle_raw, "profile_id"),
             ),
             environment_identities=tuple(environments),
             controlled_input=controlled,
@@ -643,6 +692,14 @@ def decode_evidence_manifest(raw: object) -> EvidenceManifest | None:
             comparison_evidence=comparisons,
             verdict_evidence=_decode_verdict_evidence(payload.get("verdict_evidence")),
             created_at=_expect_str(payload.get("created_at"), "created_at"),
+            graph_traceability=_decode_graph_traceability(payload.get("graph_traceability")),
+            dialect_profiles=_decode_string_map(payload.get("dialect_profiles"), "dialect_profiles"),
+            semantic_facts=_decode_string_map(payload.get("semantic_facts"), "semantic_facts"),
+            application_ir=_decode_string_map(payload.get("application_ir"), "application_ir"),
+            capability_analysis=_decode_string_map(payload.get("capability_analysis"), "capability_analysis"),
+            transformation_plan=_decode_string_map(payload.get("transformation_plan"), "transformation_plan"),
+            java_generation=_decode_string_map(payload.get("java_generation"), "java_generation"),
+            build_artifact=_decode_string_map(payload.get("build_artifact"), "build_artifact"),
         )
     except PersistenceCorruptionError:
         raise

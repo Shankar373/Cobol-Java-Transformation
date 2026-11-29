@@ -11,7 +11,9 @@ It handles only the supported constructs:
 - //DD * (inline data)
 - //* comments
 - COND parameter
-- SET symbolic parameters
+- IF/THEN/ELSE/ENDIF: recorded on each step's ``condition`` (never evaluated)
+- in-stream and library PROC expansion, SET and symbolic parameters
+  (``engine.jcl.preprocess``, applied before parsing)
 - Step ordering (source order preserved)
 
 Unsupported constructs produce minimal IR without error.
@@ -23,6 +25,8 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
+from engine.jcl.preprocess import expand, procedure_members
+from engine.transformation.diagnostics import Diagnostic, DiagnosticCode, DiagnosticLevel
 from engine.transformation.ir import (
     JclApplication,
     JclCondition,
@@ -42,6 +46,13 @@ class JclParser:
         job = parser.parse(jcl_text)
     """
 
+    def __init__(self) -> None:
+        self._diagnostics: list[Diagnostic] = []
+
+    @property
+    def diagnostics(self) -> list[Diagnostic]:
+        return list(self._diagnostics)
+
     def parse(self, source: str) -> JclJob:
         """Parse JCL source text into a JclJob IR.
 
@@ -60,21 +71,28 @@ class JclParser:
             return jobs[0]
         return JclJob(name="")
 
-    def parse_jobs(self, source: str) -> tuple[JclJob, ...]:
+    def parse_jobs(
+        self, source: str, library: dict[str, str] | None = None,
+    ) -> tuple[JclJob, ...]:
         """Parse JCL source text into every JOB it declares, in source order.
+        self._diagnostics = []
 
         Each ``JOB`` statement starts a new :class:`JclJob`; statements
         stay attributed to the job they follow (no merging, no silent
         loss).
 
+        Procedures and symbolic parameters are expanded first
+        (``engine.jcl.preprocess``); ``library`` supplies catalogued procedures.
+
         Args:
             source: JCL source text
+            library: other members (name -> text) that may define procedures
 
         Returns:
             One ``JclJob`` per JOB statement; empty tuple only when the
             source carries no statements at all.
         """
-        return tuple(self._parse_lines(source.splitlines()))
+        return tuple(self._parse_lines(expand(source, library).text.splitlines()))
 
     def parse_application(self, sources: dict[str, str]) -> JclApplication:
         """Parse multiple JCL sources into a JclApplication.
@@ -86,8 +104,12 @@ class JclParser:
             JclApplication with all jobs and dependencies
         """
         jobs: list[JclJob] = []
+        library = sources
+        skipped = procedure_members(sources)  # procedure-only members are not job streams
         for filename, source in sources.items():
-            for job in self.parse_jobs(source):
+            if filename in skipped:
+                continue
+            for job in self.parse_jobs(source, library):
                 # replace() keeps every job field (including fields added
                 # later) without a hand-maintained copy list.
                 jobs.append(replace(job, source_path=filename))
@@ -108,6 +130,8 @@ class JclParser:
         comments: list[str] = []
         job_level_dds: list[JclDD] = []
         job_seen = False
+        # Open IF blocks, outermost first: (expression, in_else_branch).
+        if_stack: list[list] = []
 
         def flush() -> None:
             """Append the job accumulated so far and reset the buffers."""
@@ -148,6 +172,41 @@ class JclParser:
             # Parse the //NAME field
             rest = line[2:].strip()
 
+            # IF / ELSE / ENDIF: recorded on the steps they enclose, never evaluated
+            if_match = re.match(r"(?:\S+\s+)?IF\s*(\(.*\)|\S.*?)\s+THEN\b", rest, re.IGNORECASE)
+            if if_match:
+                self._diagnostics.append(Diagnostic(
+                    level=DiagnosticLevel.WARNING,
+                    code=DiagnosticCode.JCL_CONDITIONAL_UNEVALUATED,
+                    message=f"JCL_CONDITIONAL_UNEVALUATED: JCL IF/ELSE/ENDIF conditional at line {i+1} "
+                            f"is recorded but never evaluated: {if_match.group(1).strip()}",
+                    location=str(i + 1),
+                ))
+                if_stack.append([if_match.group(1).strip(), False])
+                i += 1
+                continue
+            if re.match(r"(?:\S+\s+)?ELSE\b", rest, re.IGNORECASE) and if_stack:
+                self._diagnostics.append(Diagnostic(
+                    level=DiagnosticLevel.WARNING,
+                    code=DiagnosticCode.JCL_CONDITIONAL_UNEVALUATED,
+                    message=f"JCL_CONDITIONAL_UNEVALUATED: JCL ELSE at line {i+1} is recorded but never evaluated",
+                    location=str(i + 1),
+                ))
+                if_stack[-1][1] = True
+                i += 1
+                continue
+            if re.match(r"(?:\S+\s+)?ENDIF\b", rest, re.IGNORECASE):
+                self._diagnostics.append(Diagnostic(
+                    level=DiagnosticLevel.WARNING,
+                    code=DiagnosticCode.JCL_CONDITIONAL_UNEVALUATED,
+                    message=f"JCL_CONDITIONAL_UNEVALUATED: JCL ENDIF at line {i+1} is recorded but never evaluated",
+                    location=str(i + 1),
+                ))
+                if if_stack:
+                    if_stack.pop()
+                i += 1
+                continue
+
             # Check for JOB
             if " JOB " in rest or rest.upper().startswith("JOB "):
                 # A second JOB statement closes the job accumulated so far
@@ -161,12 +220,23 @@ class JclParser:
             # Check for EXEC
             if " EXEC " in rest or rest.upper().startswith("EXEC "):
                 step, i = self._parse_exec(rest, i, lines)
+                if if_stack and step.condition is None:
+                    expression = " AND ".join(
+                        f"NOT {expr}" if in_else else expr for expr, in_else in if_stack
+                    )
+                    in_else = if_stack[-1][1]
+                    step = replace(step, condition=JclCondition(
+                        condition_type="IF",
+                        if_expression=expression,
+                        then_steps=() if in_else else (step.name,),
+                        else_steps=(step.name,) if in_else else (),
+                    ))
                 steps.append(step)
                 continue
 
             # Check for DD
             if " DD " in rest or rest.upper().startswith("DD "):
-                dd, i = self._parse_dd(rest, i)
+                dd, i = self._parse_dd(rest, i, lines)
                 if steps:
                     # This DD belongs to the current step
                     steps[-1] = JclStep(
@@ -268,7 +338,7 @@ class JclParser:
                 content = next_line[2:].strip()
                 # Check if this is a DD statement
                 if " DD " in content.upper() or content.upper().startswith("DD "):
-                    dd, i = self._parse_dd(content, i)
+                    dd, i = self._parse_dd(content, i, lines)
                     dds.append(dd)
                     continue
                 else:
@@ -295,14 +365,15 @@ class JclParser:
         params: dict[str, str] = {}
 
         # Check for PGM=
-        pgm_match = re.search(r"PGM=(\S+)", exec_str, re.IGNORECASE)
+        pgm_match = re.search(r"(?<![A-Za-z0-9])PGM=([^,\s]+)", exec_str, re.IGNORECASE)
         if pgm_match:
-            program = pgm_match.group(1).rstrip(",")
+            # the value ends at the next comma: ``PGM=PAY,COND=(4,LT)`` names PAY
+            program = pgm_match.group(1)
 
         # Check for PROC=
-        proc_match = re.search(r"PROC=(\S+)", exec_str, re.IGNORECASE)
+        proc_match = re.search(r"(?<![A-Za-z0-9])PROC=([^,\s]+)", exec_str, re.IGNORECASE)
         if proc_match:
-            procedure = proc_match.group(1).rstrip(",")
+            procedure = proc_match.group(1)
 
         # Parse other parameters
         other_params = self._parse_parameters(exec_str)
@@ -314,8 +385,13 @@ class JclParser:
             parameters=params if params else None,
         )
 
-    def _parse_dd(self, line: str, start_idx: int) -> tuple[JclDD, int]:
+    def _parse_dd(
+        self, line: str, start_idx: int, lines: list[str] | None = None,
+    ) -> tuple[JclDD, int]:
         """Parse a DD statement.
+
+        With ``lines`` given, the records of an inline ``DD *`` / ``DD DATA`` stream are
+        collected (up to the ``/*`` delimiter or the next ``//`` statement) and consumed.
 
         Returns:
             (JclDD, next_line_index)
@@ -342,8 +418,11 @@ class JclParser:
         sysout = ""
         is_temporary = False
         is_inline = False
+        is_dummy = False
 
-        if dd_str.upper() == "DATA":
+        if dd_str.upper().startswith("DUMMY"):
+            is_dummy = True
+        elif dd_str.upper() == "DATA":
             is_inline = True
         elif dd_str.upper().startswith("*"):
             is_inline = True
@@ -381,6 +460,16 @@ class JclParser:
         if dataset.startswith("&&") or sysout:
             is_temporary = True
 
+        next_index = start_idx + 1
+        inline_data: list[str] = []
+        if is_inline and lines is not None:
+            while next_index < len(lines) and not lines[next_index].startswith("//"):
+                if lines[next_index].startswith("/*"):
+                    next_index += 1  # the delimiter belongs to the stream
+                    break
+                inline_data.append(lines[next_index])
+                next_index += 1
+
         return (
             JclDD(
                 name=dd_name,
@@ -393,8 +482,10 @@ class JclParser:
                 sysout=sysout,
                 is_temporary=is_temporary,
                 is_inline=is_inline,
+                inline_data=tuple(inline_data),
+                is_dummy=is_dummy,
             ),
-            start_idx + 1,
+            next_index,
         )
 
 

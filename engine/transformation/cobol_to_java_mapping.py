@@ -30,6 +30,10 @@ import re
 
 from engine.transformation import figurative
 from engine.transformation.source_format import unquote_literal
+from engine.transformation.alternate_key import alternate_key_problem, alternate_ordinal
+from engine.transformation.intrinsic import parse_function
+from engine.transformation.refmod import REFMOD_ANYWHERE, parse_refmod
+from engine.transformation.binary_record import certified_binary_record
 from engine.transformation.control_flow import (
     RUN_UNIT_ENTRY_METHOD,
     RUN_UNIT_EXIT_STATUS_METHOD,
@@ -81,6 +85,12 @@ from engine.transformation.ir import (
     GobackStatement,
     InitializeStatement,
     AcceptStatement,
+    InspectStatement,
+    SortStatement,
+    SetIndexStatement,
+    SearchStatement,
+    ExitPerformStatement,
+    ExecSqlStatement,
     FieldReference,
     FigurativeConstant,
     Literal,
@@ -103,6 +113,7 @@ from engine.transformation.java_ir import (
     JavaArrayAccess,
     JavaAssignment,
     JavaBasicType,
+    JavaBreak,
     JavaBinaryOp,
     JavaBlock,
     JavaCast,
@@ -460,6 +471,9 @@ def _state():
         # True while statements are lowered straight into ``main`` (the
         # program was not CALLed); EXIT PROGRAM has no effect there.
         _mapping_state.main_entry = False
+        # True while a program whose GO TOs are certified (control_flow.goto_plan_reasons) is lowered:
+        # paragraphs are run by CobolFlow, GO TO / STOP RUN throw its Goto / Stop errors.
+        _mapping_state.goto_mode = False
     return _mapping_state
 
 
@@ -647,6 +661,63 @@ def _group_move_statements(source: str, target: str, program) -> list[JavaStatem
     ]
 
 
+def _edited_default(item: DataItem) -> JavaExpression:
+    """Initial value of a numeric-edited item: the edited zero (oracle-pinned:
+    an uninitialised ``PIC ZZ,ZZ9.99`` item displays ``     0.00``)."""
+    return _edit_call(
+        JavaLiteral(value="0", java_type=JavaType(basic_type=JavaBasicType.DECIMAL)),
+        0, item,
+    )
+
+
+def _edit_call(value: JavaExpression, scale: int, item: DataItem) -> JavaExpression:
+    return JavaMethodCall(
+        class_name="CobolEdit", method_name="edit", is_static=True,
+        arguments=(
+            value,
+            _int_lit(scale),
+            _str_lit(item.edit_pic or ""),
+            JavaLiteral(value="true" if item.blank_when_zero else "false"),
+        ),
+    )
+
+
+def _edited_move_expression(
+    source: str,
+    source_expr: JavaExpression,
+    item: DataItem,
+    program,
+) -> JavaExpression:
+    """MOVE of a number into a numeric-edited item (certified subset).
+
+    The sender is a numeric literal, ZERO, or a numeric item; ``CobolEdit``
+    receives its exact value and its declared scale (GnuCOBOL aligns the
+    sender's digits on the decimal point and truncates, never rounds).
+    Anything else is refused here too - the parser already reports it.
+    """
+    text = source.strip()
+    if re.fullmatch(r"[+-]?\d*\.?\d+", text):
+        scale = len(text.split(".", 1)[1]) if "." in text else 0
+        return _edit_call(
+            _promote_numeric_expression_to_decimal(source_expr, program), scale, item
+        )
+    if text.upper() in ("ZERO", "ZEROS", "ZEROES"):
+        return _edit_call(
+            JavaLiteral(value="0", java_type=JavaType(basic_type=JavaBasicType.DECIMAL)),
+            0, item,
+        )
+    sender = _find_data_item(program, text)
+    if sender is not None and sender.is_numeric and not sender.edit_pic:
+        return _edit_call(
+            _promote_numeric_expression_to_decimal(source_expr, program),
+            sender.decimal_places, item,
+        )
+    return JavaUnsupportedExpression(
+        source_expression=f"MOVE {source} TO {item.name}",
+        reason="only a number may be moved into a numeric-edited item",
+    )
+
+
 def _alphanumeric_to_numeric(
     source: str,
     source_expr: JavaExpression,
@@ -726,6 +797,338 @@ def _alphanumeric_to_numeric(
     return JavaMethodCall(
         class_name=parse[0], method_name=parse[1], is_static=True, arguments=(checked,),
     )
+
+
+_VARYING_CLAUSE = re.compile(
+    r"^\s*(?:VARYING\s+)?(.+?)\s+FROM\s+(.+?)(?:\s+BY\s+(.+?))?\s+UNTIL\s+(.+?)\s*$", re.IGNORECASE | re.DOTALL)
+
+
+def _varying_clauses(text: str) -> list[tuple[str, str, str, str]] | None:
+    """``(variable, init, step, condition)`` of every clause of ``VARYING v FROM a BY b UNTIL c [AFTER ...]``."""
+    pieces = re.split(r"\s+AFTER\s+", (text or "").strip(), flags=re.IGNORECASE)
+    clauses = []
+    for piece in pieces:
+        match = _VARYING_CLAUSE.match(piece)
+        if match is None:
+            return None
+        clauses.append((match.group(1).strip(), match.group(2).strip(), (match.group(3) or "1").strip(),
+                        match.group(4).strip()))
+    return clauses
+
+
+def _lower_varying_chain(stmt, clauses, program, called_programs) -> list:
+    """PERFORM VARYING a ... [AFTER b ...] [AFTER c ...] with TEST BEFORE or TEST AFTER (GnuCOBOL 3.1.2, pinned by
+    tests/integration/test_varying_oracle.py).
+
+    Every control item is initialised first (also when the outermost test is already true); a level's item is
+    initialised at the start of each iteration of the level above and again right after that level's step, so a start
+    value that depends on an outer item is fresh in every iteration and an item leaves the loop with its FROM value (as
+    computed at the last step of the level above). TEST AFTER
+    runs the body, then tests the level's condition, then increments (the item keeps the value that satisfied it).
+    """
+    variables = []
+    for name, init, step, condition in clauses:
+        item = _find_data_item(program, name)
+        problem = None
+        if (
+            item is None or not item.is_numeric or item.decimal_places > 0 or item.pic_length > 9
+            or "(" in name or item.usage not in (None, "", "DISPLAY")
+        ):
+            problem = "PERFORM VARYING control item must be a declared unsubscripted integer PIC 9(1..9) field"
+        variables.append((name.replace("-", "_"), init, step, condition, problem))
+
+    def initial(index: int) -> JavaStatement:
+        name, init, _, _, problem = variables[index]
+        expression: JavaExpression = (
+            JavaUnsupportedExpression(source_expression=stmt.until_condition, reason=problem)
+            if problem else map_cobol_expr_to_java(init))
+        return JavaAssignment(target=name, expression=expression)
+
+    def increment(index: int) -> JavaStatement:
+        name, _, step, _, _ = variables[index]
+        return JavaAssignment(target=name, expression=JavaBinaryOp(
+            left=JavaVariableRef(name=name), operator="+", right=map_cobol_expr_to_java(step)))
+
+    def done(index: int) -> JavaExpression:
+        return map_cobol_condition_to_java(variables[index][3], program=program)
+
+    body: list[JavaStatement] = []
+    if stmt.body:
+        for s in stmt.body:
+            body.extend(map_cobol_statement(s, program, called_programs))
+    elif stmt.thru_target:
+        body.extend(_thru_calls(stmt, program))
+    elif stmt.paragraph_name:
+        body.append(JavaMethodCallStatement(call=JavaMethodCall(
+            method_name=_paragraph_method_name(program, stmt.paragraph_name), arguments=())))
+
+    count = len(variables)
+
+    def level(index: int) -> JavaStatement:
+        # every deeper item is initialised at the start of each iteration of this level (also when the next level's
+        # loop then runs zero times); this level's step initialises only the next item again
+        entry = [initial(deeper) for deeper in range(index + 1, count)]
+        inner: list[JavaStatement] = list(body) if index == count - 1 else entry + [level(index + 1)]
+        step = [increment(index)] + ([initial(index + 1)] if index + 1 < count else [])
+        if stmt.test_after:
+            return JavaWhile(
+                condition=JavaVariableRef(name="true"),
+                body=tuple(inner + [JavaIf(condition=done(index), then_body=(JavaBreak(),))] + step))
+        return JavaWhile(condition=_negate_condition(done(index)), body=tuple(inner + step))
+
+    # at the start only the first two items are initialised: a third (and deeper) one is initialised inside the loops
+    return [initial(index) for index in range(min(count, 2))] + [level(0)]
+
+
+def _refmod_unsupported(text: str, reason: str) -> JavaUnsupportedExpression:
+    return JavaUnsupportedExpression(source_expression=text, reason=f"reference modification: {reason}")
+
+
+def _refmod_int(text: str, program) -> JavaExpression | None:
+    """A reference-modification start / length: an integer literal, an unsigned integer DISPLAY item of at most nine
+    digits, or ``item +/- literal`` (an operator needs its spaces: ``N-1`` is a data name)."""
+    text = (text or "").strip()
+    if re.fullmatch(r"\d+", text):
+        return _int_lit(int(text))
+    match = re.fullmatch(r"([A-Za-z][\w-]*)(?:\s+([+-])\s+(\d+))?", text)
+    if match is None:
+        match = re.fullmatch(r"([A-Za-z][\w-]*)\s*([+])\s*(\d+)", text)
+    if match is None:
+        return None
+    item = _find_data_item(program, match.group(1))
+    if (
+        item is None or not item.is_numeric or item.decimal_places > 0 or item.signed or item.occurs
+        or not 0 < item.pic_length <= 9 or item.usage not in (None, "", "DISPLAY")
+    ):
+        return None
+    reference = JavaVariableRef(name=match.group(1).replace("-", "_"))
+    if match.group(2):
+        return JavaBinaryOp(left=reference, operator=match.group(2), right=_int_lit(int(match.group(3))))
+    return reference
+
+
+def _refmod_base(name: str, program, text: str):
+    """(Java String of the base item, "alnum" | "digits") or an unsupported expression."""
+    item = _find_data_item(program, name)
+    if item is None or item.occurs or _substantive_children(item) or item.usage not in (None, "", "DISPLAY"):
+        return _refmod_unsupported(text, "the base is not a plain elementary DISPLAY item")
+    variable = JavaVariableRef(name=name.replace("-", "_"))
+    if item.is_alphanumeric and item.pic_length > 0:
+        return variable, "alnum"
+    if item.is_numeric and not item.signed and item.decimal_places == 0 and item.pic_length > 0:
+        return JavaMethodCall(
+            class_name="String", method_name="format", is_static=True,
+            arguments=(_str_lit(f"%0{item.pic_length}d"), variable)), "digits"
+    return _refmod_unsupported(text, "a signed, decimal or edited base is not certified")
+
+
+def _refmod_string(text: str, program) -> JavaExpression | None:
+    """The Java String of ``name(start:length)`` (``None`` when ``text`` is not a reference modification)."""
+    ref = parse_refmod(text)
+    if ref is None:
+        return None
+    base = _refmod_base(ref.name, program, text)
+    if isinstance(base, JavaUnsupportedExpression):
+        return base
+    start = _refmod_int(ref.start, program)
+    length = _refmod_int(ref.length, program) if ref.length else None
+    if start is None or (ref.length and length is None):
+        return _refmod_unsupported(text, "start and length must be integer literals, unsigned integer items or item +/- literal")
+    arguments = (base[0], start) if length is None else (base[0], start, length)
+    return JavaMethodCall(
+        class_name="CobolRef", method_name="subRest" if length is None else "sub", arguments=arguments, is_static=True)
+
+
+def _refmod_move_into(source_text: str, source: JavaExpression, target_text: str, program) -> JavaAssignment:
+    """MOVE <source> TO name(start:length): only those characters of the item change."""
+    ref = parse_refmod(target_text)
+    assert ref is not None
+    name = ref.name.replace("-", "_")
+
+    def refuse(reason: str) -> JavaAssignment:
+        return JavaAssignment(target=name, expression=_refmod_unsupported(target_text, reason))
+
+    base = _refmod_base(ref.name, program, target_text)
+    if isinstance(base, JavaUnsupportedExpression) or base[1] != "alnum":
+        return refuse("the receiver must be a plain alphanumeric item")
+    start = _refmod_int(ref.start, program)
+    length = _refmod_int(ref.length, program) if ref.length else None
+    if start is None or (ref.length and length is None):
+        return refuse("start and length must be integer literals, unsigned integer items or item +/- literal")
+    width = JavaMethodCall(object_ref=base[0], method_name="length", arguments=())
+    count: JavaExpression = length if length is not None else JavaBinaryOp(
+        left=JavaBinaryOp(left=width, operator="-", right=start), operator="+", right=_int_lit(1))
+    figurative = parse_figurative_constant(source_text) if isinstance(source_text, str) else None
+    if figurative is not None:
+        kind, fill = figurative
+        pattern = {"SPACES": " ", "ZERO": "0"}.get(kind) if kind != "ALL" else fill
+        if pattern is None:
+            return refuse("only SPACES, ZEROS and ALL literal figurative constants are certified")
+        piece: JavaExpression = JavaMethodCall(
+            class_name="CobolRef", method_name="repeat", arguments=(_str_lit(pattern), count), is_static=True)
+    else:
+        text = (source_text or "").strip()
+        quoted = len(text) >= 2 and text[0] == text[-1] and text[0] in "'\""
+        sender = _find_data_item(program, text) if not quoted and parse_refmod(text) is None else None
+        if not quoted and parse_refmod(text) is None and not (
+                sender is not None and sender.is_alphanumeric and sender.pic_length > 0 and not sender.occurs):
+            return refuse("the sender must be a literal, a plain alphanumeric item or another reference modification")
+        piece = source
+    if length is None:
+        call = JavaMethodCall(
+            class_name="CobolRef", method_name="putRest", arguments=(base[0], start, piece), is_static=True)
+    else:
+        call = JavaMethodCall(
+            class_name="CobolRef", method_name="put", arguments=(base[0], start, length, piece), is_static=True)
+    return JavaAssignment(target=name, expression=call)
+
+
+def _refmod_operand(text: str, program, text_whole: str):
+    """Java String of one side of a relation that involves a reference modification, or an unsupported expression."""
+    text = text.strip()
+    refmod = _refmod_string(text, program)
+    if refmod is not None:
+        return refmod
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return _str_lit(text[1:-1])
+    figurative = parse_figurative_constant(text)
+    if figurative is not None:
+        return figurative  # handled by the caller (right-hand side only)
+    item = _find_data_item(program, text)
+    if (
+        item is not None and item.is_alphanumeric and item.pic_length > 0 and not item.occurs
+        and not _substantive_children(item) and item.usage in (None, "", "DISPLAY")
+    ):
+        return JavaVariableRef(name=text.replace("-", "_"))
+    return _refmod_unsupported(
+        text_whole, "an operand of a relation is a quoted literal, SPACES, ZEROS, a plain alphanumeric item or a "
+        "reference modification")
+
+
+def _function_argument(call, program, text: str):
+    """The Java String of the argument of a certified intrinsic function, or an unsupported expression."""
+    argument = call.argument.strip()
+    refmod = _refmod_string(argument, program)
+    if refmod is not None:
+        return refmod
+    if len(argument) >= 2 and argument[0] == argument[-1] and argument[0] in "'\"":
+        return _str_lit(argument[1:-1])
+    item = _find_data_item(program, argument)
+    if (
+        item is not None and item.is_alphanumeric and item.pic_length > 0 and not item.occurs
+        and not _substantive_children(item) and item.usage in (None, "", "DISPLAY")
+    ):
+        return JavaVariableRef(name=argument.replace("-", "_"))
+    return _refmod_unsupported(
+        text, "the argument of an intrinsic function is a quoted literal, a plain alphanumeric item or a "
+        "reference modification")
+
+
+def _function_length(call, program) -> int | None:
+    """FUNCTION LENGTH of a quoted literal or a plain alphanumeric item (``None`` for any other argument)."""
+    argument = call.argument.strip()
+    if len(argument) >= 2 and argument[0] == argument[-1] and argument[0] in "'\"":
+        return len(argument[1:-1])
+    ref = parse_refmod(argument)
+    item = _find_data_item(program, ref.name if ref is not None else argument)
+    if not (
+        item is not None and item.is_alphanumeric and item.pic_length > 0 and not item.occurs
+        and not _substantive_children(item) and item.usage in (None, "", "DISPLAY")
+    ):
+        return None
+    if ref is None:
+        return item.pic_length
+    if ref.length:
+        return int(ref.length) if ref.length.isdigit() and int(ref.length) > 0 else None
+    return item.pic_length - int(ref.start) + 1 if ref.start.isdigit() else None
+
+
+def _function_string(text: str, program) -> JavaExpression | None:
+    """The Java String of a certified string function (``None`` when ``text`` is not one; LENGTH is numeric)."""
+    call = parse_function(text)
+    if call is None or call.name == "LENGTH":
+        return None
+    argument = _function_argument(call, program, text)
+    if isinstance(argument, JavaUnsupportedExpression):
+        return argument
+    method = {"UPPER-CASE": "upper", "LOWER-CASE": "lower", "REVERSE": "reverse", "TRIM": "trim"}[call.name]
+    arguments = (argument, _str_lit(call.trim)) if call.name == "TRIM" else (argument,)
+    return JavaMethodCall(class_name="CobolRef", method_name=method, arguments=arguments, is_static=True)
+
+
+def function_problem(text: str, program) -> str:
+    """Why a certified-shape intrinsic function operand is outside the certified subset ("" when inside it)."""
+    call = parse_function(text)
+    if call is None:
+        return ""
+    if call.name == "LENGTH":
+        return "" if _function_length(call, program) is not None else "LENGTH is certified for a literal or a plain item"
+    result = _function_string(text, program)
+    return result.reason if isinstance(result, JavaUnsupportedExpression) else ""
+
+
+_REFMOD_RELATIONS = (
+    ("NOT >=", "<"), ("NOT <=", ">"), ("NOT =", "!="), ("NOT >", "<="), ("NOT <", ">="),
+    (">=", ">="), ("<=", "<="), ("=", "=="), (">", ">"), ("<", "<"),
+)
+
+
+def _refmod_relation(condition: str, program) -> JavaExpression | None:
+    """``operand relation operand`` with a reference modification on either side (``None`` for any other condition)."""
+    if not REFMOD_ANYWHERE.search(condition or ""):
+        return None
+    text = condition.strip()
+    # the relational operator is the first one outside parentheses and quotes
+    depth = 0
+    quote = ""
+    split = None
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif depth == 0 and char.isspace() or (depth == 0 and index == 0):
+            rest = text[index:].lstrip()
+            for word, java in _REFMOD_RELATIONS:
+                if re.match(re.escape(word).replace(r"\ ", r"\s+") + r"(?=\s)", rest, re.IGNORECASE):
+                    start = len(text) - len(rest)
+                    split = (start, start + len(word), java)
+                    break
+            if split:
+                break
+        index += 1
+    if split is None:
+        return _refmod_unsupported(text, "only a relation between two operands is certified")
+    left_text, right_text = text[: split[0]].strip(), text[split[1]:].strip()
+    left = _refmod_operand(left_text, program, text)
+    right = _refmod_operand(right_text, program, text)
+    for side in (left, right):
+        if isinstance(side, JavaUnsupportedExpression):
+            return side
+    if isinstance(left, tuple):
+        return _refmod_unsupported(text, "a figurative constant is certified only on the right-hand side")
+    if isinstance(right, tuple):
+        kind, fill = right
+        if kind == "SPACES":
+            right = _str_lit("")
+        elif kind == "ZERO":
+            right = JavaMethodCall(
+                class_name="CobolRef", method_name="repeat",
+                arguments=(_str_lit("0"), JavaMethodCall(object_ref=left, method_name="length", arguments=())),
+                is_static=True)
+        else:
+            return _refmod_unsupported(text, "only SPACES and ZEROS are certified as the figurative operand")
+    return JavaBinaryOp(
+        left=JavaMethodCall(
+            class_name="CobolRef", method_name="compare", arguments=(left, right), is_static=True),
+        operator=split[2], right=_int_lit(0))
 
 
 def _numeric_as_alphanumeric(
@@ -1095,6 +1498,36 @@ def _accept_fail_closed_symbol(*reasons: str) -> str:
     return "UNSUPPORTED_ACCEPT$" + "$".join(reasons)
 
 
+def _inspect_fail_closed_symbol(*reasons: str) -> str:
+    """Java identifier naming an INSPECT form with no certified mapping (see the ACCEPT twin)."""
+    return "UNSUPPORTED_INSPECT$" + "$".join(reasons)
+
+
+def inspect_unsupported_reasons(stmt, program) -> list[str]:
+    """Why an INSPECT statement is outside the certified subset (empty when certified)."""
+    reasons = list(stmt.reasons)
+    item = _find_data_item(program, stmt.target)
+    if (
+        item is None or not item.is_elementary or item.occurs or item.is_numeric
+        or item.usage not in (None, "", "DISPLAY") or item.pic_length <= 0
+    ):
+        reasons.append("TARGET")
+    if stmt.mode == "TALLYING":
+        counter_item = _find_data_item(program, stmt.counter)
+        if (
+            counter_item is None
+            or not counter_item.is_elementary
+            or counter_item.occurs
+            or not counter_item.is_numeric
+            or counter_item.signed
+            or counter_item.decimal_places
+            or counter_item.usage not in (None, "", "DISPLAY")
+            or not 0 < counter_item.pic_length <= 9
+        ):
+            reasons.append("COUNTER")
+    return reasons
+
+
 def _file_fail_closed_symbol(*reasons: str) -> str:
     """Java identifier naming a file operation with no file to act on.
 
@@ -1445,6 +1878,20 @@ def _string_receiver_statements(
     ]
 
 
+def _display_integer_digits(item: DataItem) -> int:
+    """Digits DISPLAY prints for a numeric item's integer part.
+
+    A native-binary ``COMP-5`` integer prints at its storage width, not its PIC width (oracle,
+    GnuCOBOL 3.1.2: ``S9(2)`` 3 digits, ``S9(4)`` 5, ``S9(5)``..``S9(9)`` 10, ``S9(18)`` 20);
+    every other item prints its PIC digits (``COMP`` keeps binary-truncate).
+    """
+    if (item.usage or "").upper() == "COMP-5" and not item.decimal_places:
+        for limit, digits in ((2, 3), (4, 5), (9, 10), (18, 20)):
+            if item.pic_length <= limit:
+                return digits
+    return item.integer_digits
+
+
 def _numeric_display_items(program: CobolProgram) -> list[DataItem]:
     """Numeric items reachable by a ``DISPLAY`` statement, in declaration order.
 
@@ -1585,6 +2032,90 @@ def _numeric_parse_call(item: DataItem, value: JavaExpression) -> JavaExpression
     )
 
 
+def _image_items(fd: FileDefinition | None) -> list:
+    """Elementary record items in *image* order.
+
+    The keyed runtime derives the primary key as the first ``keyLen`` characters of the stored image, so the image of
+    an INDEXED record is assembled key-first and split back into the declared field order on READ; a key that is not
+    the first leaf therefore works (the image is not a VSAM image, and is never compared). Other files keep the
+    declared order.
+    """
+    if fd is None:
+        return []
+    items = [i for i in fd.record_items if not i.is_condition_name and not i.is_group]
+    if fd.organization == FileOrganization.INDEXED and fd.record_key is not None:
+        key = next((i for i in items if i.name == fd.record_key.field_name), None)
+        if key is not None and items and items[0] is not key:
+            return [key] + [i for i in items if i is not key]
+    return items
+
+
+def _alternate_specs(fd: FileDefinition | None, program) -> list[tuple[int, int, int, bool]]:
+    """(ordinal, image offset, length, duplicates) of each certified alternate key of an INDEXED file."""
+    if fd is None or not fd.alternate_keys or alternate_key_problem(program, fd):
+        return []
+    specs: list[tuple[int, int, int, bool]] = []
+    items = _image_items(fd)
+    for ordinal, key in enumerate(fd.alternate_keys, 1):
+        offset = 0
+        for item in items:
+            width = item.format_width if item.is_numeric else item.pic_length
+            if (item.name or "").upper() == key.field_name.upper():
+                specs.append((ordinal, offset, width, key.is_duplicated))
+                break
+            offset += width
+    return specs
+
+
+def _leaf_encoding(item):
+    from engine.transformation.binary_record import leaf_encoding
+
+    return leaf_encoding(item)
+
+
+def _binary_leaf_encodings(fd: FileDefinition | None) -> dict:
+    """java field name -> LeafEncoding for the packed / binary leaves of a certified binary record."""
+    if fd is None or not certified_binary_record(fd):
+        return {}
+    found = {}
+    for item in fd.record_items:
+        encoding = _leaf_encoding(item)
+        if encoding is not None and not item.is_group and not item.is_condition_name:
+            found[item.name.replace("-", "_")] = encoding
+    return found
+
+
+def _encode_leaf(value: JavaExpression, encoding) -> JavaExpression:
+    """CobolPacked.packed / binary over the field value (the bytes as ISO-8859-1 characters)."""
+    method = "packed" if encoding.kind == "packed" else "binary"
+    args: list[JavaExpression] = [value, _int_lit(encoding.digits)]
+    if encoding.scale:
+        args.insert(2, _int_lit(encoding.scale))
+    args.append(_bool_lit(encoding.signed))
+    return JavaMethodCall(class_name="CobolPacked", method_name=method, arguments=tuple(args), is_static=True)
+
+
+def _decode_leaf(item: DataItem, window: JavaExpression, encoding) -> JavaExpression:
+    """The field value from the leaf's bytes, typed as ``map_pic_to_java_type`` types the field."""
+    if encoding.scale:
+        if encoding.kind == "packed":
+            return JavaMethodCall(class_name="CobolPacked", method_name="unpackDecimal",
+                                  arguments=(window, _int_lit(encoding.scale)), is_static=True)
+        return JavaMethodCall(class_name="CobolPacked", method_name="unbinaryDecimal",
+                              arguments=(window, _bool_lit(encoding.signed), _int_lit(encoding.scale)),
+                              is_static=True)
+    if encoding.kind == "packed":
+        number: JavaExpression = JavaMethodCall(
+            class_name="CobolPacked", method_name="unpackLong", arguments=(window,), is_static=True)
+    else:
+        number = JavaMethodCall(
+            class_name="CobolPacked", method_name="unbinary",
+            arguments=(window, _bool_lit(encoding.signed)), is_static=True)
+    if item.pic_length > 9:
+        return number
+    return JavaCast(target_type=JavaType(basic_type=JavaBasicType.INT), expression=number)
+
+
 def _record_layout(fd: FileDefinition | None) -> list[tuple[str, int, bool, bool]]:
     """(java_name, width, is_numeric, is_long) per elementary record item.
 
@@ -1596,8 +2127,10 @@ def _record_layout(fd: FileDefinition | None) -> list[tuple[str, int, bool, bool
     if fd is None:
         return []
     layout: list[tuple[str, int, bool, bool]] = []
-    for item in fd.record_items:
-        if item.is_condition_name or item.is_group:
+    for item in _image_items(fd):
+        encoding = _leaf_encoding(item) if certified_binary_record(fd) else None
+        if encoding is not None:
+            layout.append((item.name.replace("-", "_"), encoding.width, False, False))
             continue
         width = item.format_width if item.is_numeric else item.pic_length
         if width <= 0:
@@ -1649,6 +2182,28 @@ def _key_expr(
     if fd is not None and fd.relative_key:
         return JavaVariableRef(name=fd.relative_key.replace("-", "_"))
     return _int_lit(0)
+
+
+def _uses_status_runtime(fd, read_next: bool) -> bool:
+    """READ on an INDEXED file whose failure status comes from the runtime (``statusSeq``): every READ of a
+    SEQUENTIAL-access file and READ NEXT of a DYNAMIC one (10 at the end, 46 when there is no position)."""
+    from engine.transformation.ir import FileAccessMode, FileOrganization
+
+    if fd is None or fd.organization != FileOrganization.INDEXED:
+        return False
+    return fd.access_mode == FileAccessMode.SEQUENTIAL or (read_next and fd.access_mode == FileAccessMode.DYNAMIC)
+
+
+def _is_sequential_access_keyed(fd) -> bool:
+    """An INDEXED file declared ``ACCESS MODE IS SEQUENTIAL``: a plain READ is READ NEXT and the CobolFileIo
+    ``*Seq`` entry points apply the sequential-access status rules (RELATIVE stays refused by the analyzer)."""
+    from engine.transformation.ir import FileAccessMode, FileOrganization
+
+    return (
+        fd is not None
+        and fd.organization == FileOrganization.INDEXED
+        and fd.access_mode == FileAccessMode.SEQUENTIAL
+    )
 
 
 def _is_relative(fd: FileDefinition | None) -> bool:
@@ -1773,8 +2328,12 @@ def _assembly_expression(
     layout = _record_layout(fd)
     if layout:
         parts: list[JavaExpression] = []
+        encodings = _binary_leaf_encodings(fd)
         for name, width, numeric, _is_long in layout:
             val: JavaExpression = JavaVariableRef(name=name)
+            if name in encodings:
+                parts.append(_encode_leaf(val, encodings[name]))
+                continue
             if numeric:
                 val = JavaMethodCall(
                     class_name="String",
@@ -1800,14 +2359,13 @@ def _disassembly_statements(
     never break ``substring``; numeric fields are trimmed then parsed
     into int/long exactly as ``map_pic_to_java_type`` typed them.
     """
-    items = [
-        item for item in (fd.record_items if fd is not None else ())
-        if not item.is_condition_name and not item.is_group
-    ]
+    items = _image_items(fd)
     if not items:
         return []
+    binary = certified_binary_record(fd)
     widths = [
-        item.format_width if item.is_numeric else item.pic_length
+        (_leaf_encoding(item).width if binary and _leaf_encoding(item) is not None
+         else item.format_width if item.is_numeric else item.pic_length)
         for item in items
     ]
     total = sum(widths)
@@ -1823,9 +2381,11 @@ def _disassembly_statements(
             method_name="substring",
             arguments=(_int_lit(offset), _int_lit(offset + width)),
         )
-        expr: JavaExpression = (
-            _numeric_parse_call(item, window) if item.is_numeric else window
-        )
+        leaf = _leaf_encoding(item) if binary else None
+        if leaf is not None:
+            expr = _decode_leaf(item, window, leaf)
+        else:
+            expr = _numeric_parse_call(item, window) if item.is_numeric else window
         stmts.append(JavaAssignment(target=name, expression=expr))
         offset += width
     return stmts
@@ -1922,6 +2482,10 @@ def _tokenize_cobol_expr(expr: str):
             tokens.append(ch)
             i += 1
             continue
+        if ch == "*" and expr[i: i + 2] == "**":
+            tokens.append("**")
+            i += 2
+            continue
         if ch in "+-*/":
             tokens.append(ch)
             i += 1
@@ -1955,12 +2519,22 @@ def _parse_cobol_expr_tokens(tokens, pos):
 
 
 def _parse_cobol_term(tokens, pos):
-    node, pos = _parse_cobol_factor(tokens, pos)
+    node, pos = _parse_cobol_power(tokens, pos)
     while pos < len(tokens) and tokens[pos] in ("*", "/"):
         op = tokens[pos]
         pos += 1
-        rhs, pos = _parse_cobol_factor(tokens, pos)
+        rhs, pos = _parse_cobol_power(tokens, pos)
         node = JavaBinaryOp(left=node, operator=op, right=rhs)
+    return node, pos
+
+
+def _parse_cobol_power(tokens, pos):
+    """``base ** exponent``: right-associative (``2 ** 3 ** 2`` is 512), tighter than ``* /`` and looser than a unary
+    sign (``-2 ** 2`` is 4, ``2 ** -2`` is 0.25), as GnuCOBOL 3.1.2 evaluates it."""
+    node, pos = _parse_cobol_factor(tokens, pos)
+    if pos < len(tokens) and tokens[pos] == "**":
+        exponent, pos = _parse_cobol_power(tokens, pos + 1)
+        node = JavaBinaryOp(left=node, operator="**", right=exponent)
     return node, pos
 
 
@@ -2134,6 +2708,8 @@ def _promote_numeric_expression_to_decimal(
                     JavaVariableRef(name="java.math.MathContext.DECIMAL128"),
                 ),
             )
+        if expr.operator == "**":
+            return _power_expression(left, right, expr.right, program)
         return JavaMethodCall(
             class_name="java.math.BigDecimal",
             method_name="valueOf",
@@ -2187,6 +2763,83 @@ def _promote_numeric_expression_to_decimal(
     )
 
 
+def _power_may_be_zero_to_zero(expr: JavaExpression) -> bool:
+    """Whether some ``**`` in the tree can evaluate ``0 ** 0`` at run time (conservative)."""
+
+    def literal(node: JavaExpression) -> float | None:
+        if isinstance(node, JavaLiteral):
+            try:
+                return float(node.value.strip().rstrip("Ll"))
+            except ValueError:
+                return None
+        return None
+
+    if isinstance(expr, JavaBinaryOp):
+        if expr.operator == "**":
+            exponent, base = literal(expr.right), literal(expr.left)
+            safe = (exponent is not None and exponent >= 1) or (base is not None and base != 0)
+            if not safe:
+                return True
+        return _power_may_be_zero_to_zero(expr.left) or _power_may_be_zero_to_zero(expr.right)
+    if isinstance(expr, JavaUnaryOp):
+        return _power_may_be_zero_to_zero(expr.operand)
+    return False
+
+
+def power_problem(expression: str, program, size_error: bool) -> str:
+    """Why the ``**`` in a COMPUTE expression is outside the certified subset ("" when inside it or when there is none)."""
+    if "**" not in (expression or ""):
+        return ""
+    tree = map_cobol_expr_to_java(expression)
+    if isinstance(tree, JavaUnsupportedExpression):
+        return tree.reason
+
+    def walk(node: JavaExpression) -> str:
+        if isinstance(node, JavaBinaryOp):
+            if node.operator == "**" and not _exponent_is_non_negative_integer(node.right, program):
+                return "exponentiation is certified only for non-negative integer exponents"
+            return walk(node.left) or walk(node.right)
+        if isinstance(node, JavaUnaryOp):
+            return walk(node.operand)
+        return ""
+
+    problem = walk(tree)
+    if not problem and size_error and _power_may_be_zero_to_zero(tree):
+        return "exponentiation under ON SIZE ERROR is certified only where 0 ** 0 is impossible"
+    return problem
+
+
+def _exponent_is_non_negative_integer(expr: JavaExpression, program: CobolProgram | None) -> bool:
+    """An exponent that is certainly a non-negative integer: digit literals, unsigned integer items, ``+`` / ``*`` / ``**`` of
+    those. A negative exponent is refused: GnuCOBOL 3.1.2 returns unstable values for it (``2 ** -1`` gave 0.5 in one
+    program and 4.00 in another), so there is no reference behaviour to reproduce."""
+    if isinstance(expr, JavaLiteral):
+        value = expr.value.strip().rstrip("Ll")
+        return value.isdigit()
+    if isinstance(expr, JavaVariableRef):
+        item = _find_data_item(program, expr.name)
+        return bool(
+            item and item.is_numeric and item.decimal_places == 0 and not item.signed and not item.occurs
+            and item.usage in (None, "", "DISPLAY"))
+    if isinstance(expr, JavaBinaryOp) and expr.operator in ("+", "*", "**"):
+        return _exponent_is_non_negative_integer(expr.left, program) and _exponent_is_non_negative_integer(
+            expr.right, program)
+    return False
+
+
+def _power_expression(left: JavaExpression, right: JavaExpression, exponent_source: JavaExpression, program):
+    """``left ** right`` in exact BigDecimal arithmetic (``BigDecimal.pow``) for a non-negative integer exponent. Anything
+    else (a negative or fractional exponent: GnuCOBOL's results are unstable or floating-point) is refused."""
+    if not _exponent_is_non_negative_integer(exponent_source, program):
+        return JavaUnsupportedExpression(
+            source_expression="**",
+            reason="exponentiation is certified only for non-negative integer exponents (digit literals, unsigned "
+            "integer items, + * ** of those); negative and fractional exponents are refused")
+    return JavaMethodCall(
+        object_ref=left, method_name="pow",
+        arguments=(JavaMethodCall(object_ref=right, method_name="intValueExact", arguments=()),))
+
+
 def _expression_requires_fractional_type(
     expr: JavaExpression,
     program: CobolProgram | None,
@@ -2202,6 +2855,8 @@ def _expression_requires_fractional_type(
         item = _find_data_item(program, _array_base_name(expr))
         return bool(item and item.decimal_places > 0)
     if isinstance(expr, JavaBinaryOp):
+        if expr.operator == "**":
+            return True  # exponentiation is always evaluated exactly (BigDecimal.pow)
         return _expression_requires_fractional_type(expr.left, program) or _expression_requires_fractional_type(expr.right, program)
     if isinstance(expr, JavaUnaryOp):
         return _expression_requires_fractional_type(expr.operand, program)
@@ -3385,6 +4040,11 @@ def map_cobol_condition_to_java(
             reason="Malformed or unsupported COBOL condition",
         )
     condition = rewrite_sign_conditions(condition)
+    refmod_relation = _refmod_relation(condition, program) if REFMOD_ANYWHERE.search(condition) and not (
+        _split_top_level(condition, "OR").__len__() > 1 or _split_top_level(condition, "AND").__len__() > 1
+        or re.match(r"(?i)^\s*NOT\s", condition)) else None
+    if refmod_relation is not None:
+        return refmod_relation
     # ``NOT <one relation>`` negates the whole relation (audit T9: the
     # textual path below rendered ``IF NOT A = 1`` as ``!A == 1``, which
     # javac rejects).  A NOT over a compound is left to the paths below.
@@ -3413,9 +4073,13 @@ def map_cobol_condition_to_java(
     # fallback below would render Java String identity (``==``) instead.
     # Decimal operands need the same, for ``compareTo`` (oracle: ``IF D < 0
     # AND N > 0`` with ``D PIC S9(5)V99`` rendered ``D < 0`` on a BigDecimal).
+    # A subscripted operand (``E(IDX) > 0 OR E(IDX) > 1``) takes the same
+    # route: the textual fallback cannot render a table reference.
     if program is not None and (
         _involves_alphanumeric(condition, program)
         or _involves_decimal(condition, program)
+        or _re.search(r"(?<![\w-])(?!(?:AND|OR|NOT)\s*\()[A-Za-z][\w-]*\(", condition, _re.IGNORECASE) is not None
+        or REFMOD_ANYWHERE.search(condition) is not None
     ):
         unwrapped = _strip_enclosing_parens(condition)
         for keyword, java_op in (("OR", "||"), ("AND", "&&")):
@@ -4052,6 +4716,47 @@ def _expand_thru_range(stmt, program) -> list[str]:
 
 
 
+_PARAGRAPH_TABLE = "COBOL_PARAGRAPHS"
+
+
+def _goto_throw(stmt, program):
+    """``GO TO name`` in a certified program: throw the target's paragraph index (CobolFlow re-dispatches)."""
+    from engine.transformation.java_ir import JavaThrow
+
+    names = [p.name.upper() for p in program.paragraphs]
+    return JavaThrow(exception_class="CobolFlow.Goto", message=str(names.index((stmt.target or "").strip().upper())))
+
+
+def _run_unit_stop():
+    from engine.transformation.java_ir import JavaThrow
+
+    return JavaThrow(exception_class="CobolFlow.Stop")
+
+
+def _thru_calls(stmt, program) -> list:
+    """Calls for ``PERFORM first THRU last``: one call per paragraph, or CobolFlow.range when a GO TO is inside."""
+    from engine.transformation.control_flow import walk_statements
+
+    names = _expand_thru_range(stmt, program)
+    if _state().goto_mode and len(names) > 1 or (_state().goto_mode and names):
+        paragraphs = {p.name.upper(): p for p in program.paragraphs}
+        order = [p.name.upper() for p in program.paragraphs]
+        if any(isinstance(s, GoToStatement)
+               for n in names for s in walk_statements(paragraphs[n.upper()].statements)):
+            return [JavaMethodCallStatement(call=JavaMethodCall(
+                method_name="CobolFlow.range",
+                arguments=(
+                    JavaLiteral(value=str(order.index(names[0].upper()))),
+                    JavaLiteral(value=str(order.index(names[-1].upper()))),
+                    JavaVariableRef(name=_PARAGRAPH_TABLE),
+                )))]
+    return [
+        JavaMethodCallStatement(call=JavaMethodCall(
+            method_name=_paragraph_method_name(program, target), arguments=()))
+        for target in names
+    ]
+
+
 # Mapper-backed capability contract. Keep this alongside the actual mapper so
 # capability analysis cannot silently drift from transformation support.
 STATEMENT_CAPABILITY_SUPPORTED = frozenset({
@@ -4062,10 +4767,11 @@ STATEMENT_CAPABILITY_SUPPORTED = frozenset({
     StopRunStatement, CallStatement,
     ExitProgramStatement, SetConditionStatement,
     UnstringStatement, GobackStatement, InitializeStatement,
-    AcceptStatement,
+    AcceptStatement, InspectStatement, ExecSqlStatement, SortStatement,
+    SetIndexStatement, SearchStatement, GoToStatement, ExitPerformStatement,
 })
 STATEMENT_CAPABILITY_PARTIAL = frozenset()
-STATEMENT_CAPABILITY_UNSUPPORTED = frozenset({GoToStatement})
+STATEMENT_CAPABILITY_UNSUPPORTED: frozenset[type] = frozenset()
 
 
 def classify_statement_capability(stmt: Statement) -> str:
@@ -4115,7 +4821,7 @@ def map_cobol_statement(
         for item in _numeric_display_items(program):
             field_display_formats[item.name.replace("-", "_")] = (
                 display_format_spec(
-                    integer_digits=item.integer_digits,
+                    integer_digits=_display_integer_digits(item),
                     decimal_digits=item.decimal_places,
                     signed=item.signed,
                 ),
@@ -4123,19 +4829,53 @@ def map_cobol_statement(
             )
 
     if isinstance(stmt, MoveStatement):
-        source = map_cobol_expr_to_java(stmt.source)
+        move_function = parse_function(stmt.source) if isinstance(stmt.source, str) else None
+        function_source: JavaExpression | None = None
+        if move_function is not None and move_function.name == "LENGTH":
+            size = _function_length(move_function, program)
+            if size is None:
+                function_source = _refmod_unsupported(stmt.source, "LENGTH is certified for a literal or a plain item")
+            else:
+                stmt = _dc_replace(stmt, source=str(size))
+        elif move_function is not None:
+            function_source = _function_string(stmt.source, program)
+        refmod_source = _refmod_string(stmt.source, program) if isinstance(stmt.source, str) else None
+        if function_source is not None:
+            refmod_source = function_source
+        source = refmod_source if refmod_source is not None else map_cobol_expr_to_java(stmt.source)
         # The IR stores every destination in ``targets`` (primary first) and
         # mirrors the primary one into ``target``. Emitting ``target`` and
         # then iterating the full tuple would duplicate the primary
         # assignment, so ``targets`` is the authoritative list.
         move_targets = stmt.targets or ((stmt.target,) if stmt.target else ())
         for move_target in move_targets:
+            if parse_refmod(move_target) is not None:
+                result.append(_refmod_move_into(stmt.source, source, move_target, program))
+                continue
             group_statements = _group_move_statements(stmt.source, move_target, program)
             if group_statements is not None:
                 result.extend(group_statements)
                 continue
             expression = source
             item = _find_data_item(program, move_target)
+            if item is not None and item.edit_pic:
+                result.append(JavaAssignment(
+                    target=cobol_reference_to_java_source(move_target),
+                    expression=(
+                        # a reference-modified sender into an edited receiver is not certified
+                        _refmod_unsupported(stmt.source, "an edited receiver is not certified")
+                        if refmod_source is not None
+                        else _edited_move_expression(stmt.source, source, item, program)
+                    ),
+                ))
+                continue
+            if refmod_source is not None and item is not None and item.is_numeric:
+                # a reference-modified sender into a numeric receiver is not certified
+                result.append(JavaAssignment(
+                    target=cobol_reference_to_java_source(move_target),
+                    expression=_refmod_unsupported(stmt.source, "a numeric receiver is not certified"),
+                ))
+                continue
             converted = (
                 _alphanumeric_to_numeric(stmt.source, source, move_target, item, program)
                 if item is not None and item.is_numeric
@@ -4182,7 +4922,10 @@ def map_cobol_statement(
                     # the right, or truncate on the right before any
                     # subsequent use.  A numeric sender contributes its
                     # unsigned digits, not Java's rendering of the number.
-                    characters = _numeric_as_alphanumeric(stmt.source, source, program)
+                    characters = (
+                        None if refmod_source is not None
+                        else _numeric_as_alphanumeric(stmt.source, source, program)
+                    )
                     padded = JavaMethodCall(
                         class_name="String", method_name="format", is_static=True,
                         arguments=(
@@ -4360,13 +5103,23 @@ def map_cobol_statement(
         target = cobol_reference_to_java_source(stmt.target)
         expression = (
             _map_cobol_expression_to_java(stmt.expression_expr)
-            if stmt.expression_expr is not None
+            if stmt.expression_expr is not None and "**" not in (stmt.expression or "")
             else map_cobol_expr_to_java(stmt.expression)
         )
         if isinstance(expression, JavaUnsupportedExpression):
             expression = JavaUnsupportedExpression(
                 source_expression=stmt.expression,
                 reason=expression.reason,
+            )
+        elif (
+            (getattr(stmt, "size_error_body", ()) or getattr(stmt, "not_size_error_body", ()))
+            and _power_may_be_zero_to_zero(expression)
+        ):
+            expression = JavaUnsupportedExpression(
+                source_expression=stmt.expression,
+                reason="exponentiation under ON SIZE ERROR is certified only where 0 ** 0 is impossible (a positive "
+                "literal exponent or a non-zero literal base): GnuCOBOL 3.1.2 raises the size-error condition for a "
+                "run-time 0 ** 0 yet still stores 1",
             )
         _emit_arithmetic(result, stmt, target, expression, program, called_programs)
 
@@ -4402,6 +5155,19 @@ def map_cobol_statement(
     elif isinstance(stmt, DisplayStatement):
         parts: list[JavaExpression] = []
         for part in stmt.parts:
+            refmod_part = _refmod_string(part, program)
+            function_call = parse_function(part)
+            if function_call is not None and function_call.name == "LENGTH":
+                size = _function_length(function_call, program)
+                refmod_part = (
+                    _str_lit(f"{size:09d}" if parse_refmod(function_call.argument.strip()) else str(size)) if size is not None
+                    else _refmod_unsupported(part, "LENGTH is certified for a literal or a plain item")
+                )
+            elif function_call is not None:
+                refmod_part = _function_string(part, program)
+            if refmod_part is not None:
+                parts.append(refmod_part)
+                continue
             is_quoted = (
                 (part.startswith("'") and part.endswith("'"))
                 or (part.startswith('"') and part.endswith('"'))
@@ -4464,11 +5230,12 @@ def map_cobol_statement(
             concat = JavaStringConcat(parts=tuple(parts))
             # out.println(...) or System.err.println(...) based on destination
             is_stderr = stmt.destination == "STDERR"
+            print_method = "print" if stmt.no_advancing else "println"
             if is_stderr:
                 result.append(JavaMethodCallStatement(
                     call=JavaMethodCall(
                         object_ref=JavaVariableRef(name="System.err"),
-                        method_name="println",
+                        method_name=print_method,
                         arguments=(concat,),
                     )
                 ))
@@ -4476,7 +5243,7 @@ def map_cobol_statement(
                 result.append(JavaMethodCallStatement(
                     call=JavaMethodCall(
                         object_ref=JavaVariableRef(name="System.out"),
-                        method_name="println",
+                        method_name=print_method,
                         arguments=(concat,),
                     )
                 ))
@@ -4504,10 +5271,13 @@ def map_cobol_statement(
         # capability registry classifies the program UNSUPPORTED and the
         # planner blocks before any verdict.  The comment itself stays
         # for traceability per BL-026 acceptance criterion (3).
-        result.append(JavaComment(text=f"// GO TO {stmt.target}"))
+        if _state().goto_mode:
+            result.append(_goto_throw(stmt, program))
+        else:
+            result.append(JavaComment(text=f"// GO TO {stmt.target}"))
 
     elif isinstance(stmt, StopRunStatement):
-        result.append(JavaReturn())
+        result.append(_run_unit_stop() if _state().goto_mode else JavaReturn())
 
     elif isinstance(stmt, ExitProgramStatement):
         # EXIT PROGRAM returns control to the caller — a Java return from the
@@ -4524,7 +5294,7 @@ def map_cobol_statement(
     elif isinstance(stmt, GobackStatement):
         # GOBACK returns control to the caller — a Java return from the
         # generated program body.
-        result.append(JavaReturn())
+        result.append(_run_unit_stop() if _state().goto_mode else JavaReturn())
 
     elif isinstance(stmt, AcceptStatement):
         # ACCEPT <field> [FROM device] — certified stdin subset.
@@ -4655,6 +5425,97 @@ def map_cobol_statement(
                     ),
                 ))
 
+    elif isinstance(stmt, ExecSqlStatement):
+        # JDBC lowering of the certified embedded-SQL subset (PostgreSQL target); anything
+        # else fails closed by name (engine/transformation/exec_sql_lowering.py).
+        from engine.transformation.exec_sql_lowering import lower as _lower_exec_sql
+        result.extend(_lower_exec_sql(stmt, program))
+
+    elif isinstance(stmt, ExitPerformStatement):
+        # leave the innermost loop; the parser accepts EXIT PERFORM only directly inside an inline PERFORM
+        from engine.transformation.java_ir import JavaBreak as _JavaBreak
+
+        result.append(_JavaBreak())
+
+    elif isinstance(stmt, SetIndexStatement):
+        from engine.transformation.search_lowering import lower_set as _lower_set
+        result.extend(_lower_set(stmt, program))
+
+    elif isinstance(stmt, SearchStatement):
+        # linear SEARCH lowered to a loop over the index; refused forms fail closed by name
+        # (engine/transformation/search_lowering.py)
+        from engine.transformation.search_lowering import lower_search as _lower_search
+        result.extend(_lower_search(
+            stmt, program, lambda nested: map_cobol_statement(nested, program, called_programs)))
+
+    elif isinstance(stmt, SortStatement):
+        # File-to-file SORT lowered to CobolSort.run; anything else fails closed by name
+        # (engine/transformation/sort_lowering.py).
+        from engine.transformation.sort_lowering import lower as _lower_sort
+        result.extend(_lower_sort(stmt, program))
+
+    elif isinstance(stmt, InspectStatement):
+        # INSPECT with literal operands; semantics pinned by the GnuCOBOL oracle
+        # (tests/integration/test_inspect_oracle.py).  The target must be an
+        # elementary DISPLAY PIC X item and a TALLYING counter an unsigned integer
+        # DISPLAY item of at most 9 digits; anything else fails closed by name.
+        result.append(JavaComment(text=f"INSPECT {stmt.target}"))
+        java_target = stmt.target.replace("-", "_")
+        counter_item = _find_data_item(program, stmt.counter) if stmt.mode == "TALLYING" else None
+        reasons = inspect_unsupported_reasons(stmt, program)
+        if reasons or stmt.mode not in ("TALLYING", "REPLACING", "CONVERTING"):
+            result.append(JavaAssignment(
+                target=java_target,
+                expression=JavaVariableRef(
+                    name=_inspect_fail_closed_symbol(*(dict.fromkeys(reasons) or ("FORM",)))
+                ),
+            ))
+        else:
+            def _text(value: str) -> JavaLiteral:
+                return JavaLiteral(
+                    value=value, java_type=JavaType(basic_type=JavaBasicType.STRING)
+                )
+
+            phrase_args: list[JavaExpression] = []
+            for phrase in stmt.phrases:
+                phrase_args.extend(_text(v) for v in (
+                    phrase.kind, phrase.pattern, phrase.replacement,
+                    phrase.order, phrase.after, phrase.before,
+                ))
+            if stmt.mode == "TALLYING":
+                counter_name = stmt.counter.replace("-", "_")
+                call = JavaMethodCall(
+                    class_name="CobolInspect",
+                    method_name="tally",
+                    arguments=(
+                        JavaVariableRef(name=java_target),
+                        JavaVariableRef(name=counter_name),
+                        JavaLiteral(
+                            value=str(counter_item.pic_length),
+                            java_type=JavaType(basic_type=JavaBasicType.INT),
+                        ),
+                        *phrase_args,
+                    ),
+                    is_static=True,
+                )
+                result.append(JavaAssignment(
+                    target=counter_name,
+                    expression=JavaCast(
+                        target_type=JavaType(basic_type=JavaBasicType.INT),
+                        expression=call,
+                    ),
+                ))
+            else:
+                result.append(JavaAssignment(
+                    target=java_target,
+                    expression=JavaMethodCall(
+                        class_name="CobolInspect",
+                        method_name="rewrite",
+                        arguments=(JavaVariableRef(name=java_target), *phrase_args),
+                        is_static=True,
+                    ),
+                ))
+
     elif isinstance(stmt, InitializeStatement):
         # INITIALIZE field1 [field2 ...] — oracle-proven GnuCOBOL 3.1.2
         # semantics (tests/integration/test_initialize_oracle_proof.py):
@@ -4739,8 +5600,10 @@ def map_cobol_statement(
         else:
             # Indexed random READ (no NEXT) uses the current record-key field.
             # READ NEXT / sequential uses the cursor. Relative uses RRN.
-            relative_read = _is_relative(fd) and not stmt.read_next
-            if not stmt.key and not relative_read and not stmt.read_next:
+            # On a keyed file declared ACCESS MODE SEQUENTIAL a plain READ *is* READ NEXT.
+            read_next = stmt.read_next or _is_sequential_access_keyed(fd)
+            relative_read = _is_relative(fd) and not read_next
+            if not stmt.key and not relative_read and not read_next:
                 if fd is not None and fd.record_key is not None:
                     key_item = _key_field_item(fd, program)
                     if key_item is not None:
@@ -4755,12 +5618,18 @@ def map_cobol_statement(
             keyed = bool(stmt_key_for_read) or (
                 has_inv and not has_at_end
                 and fd is not None and fd.record_key is not None
-                and not stmt.read_next
+                and not read_next
             )
             read_var = _fresh_io_var("read")
             if relative_read:
                 call = _cobol_call(
                     "readRelative", _str_lit(path), _key_expr("", fd, program),
+                )
+            elif keyed and fd is not None and alternate_ordinal(fd, stmt_key_for_read) and not alternate_key_problem(
+                    program, fd):
+                call = _cobol_call(
+                    "readAlt", _str_lit(path), _int_lit(alternate_ordinal(fd, stmt_key_for_read)),
+                    _key_expr(stmt_key_for_read, fd, program),
                 )
             elif keyed:
                 call = _cobol_call(
@@ -4771,6 +5640,8 @@ def map_cobol_statement(
                 call = _cobol_call(
                     "readRecord", _str_lit(path), _int_lit(_record_total_width(fd)),
                 )
+            elif _uses_status_runtime(fd, read_next):
+                call = _cobol_call("readNextSeq", _str_lit(path))
             else:
                 call = _cobol_call("readNext", _str_lit(path))
             result.append(JavaLocalVarDecl(
@@ -4799,7 +5670,24 @@ def map_cobol_statement(
             # sequential cursor READ signals AT END (10).
             fail_status = "23" if (keyed or relative_read) else "10"
             else_body: list[JavaStatement] = []
-            if status_var or has_at_end or has_inv:
+            if _uses_status_runtime(fd, read_next) and not keyed and (status_var or has_at_end):
+                # ACCESS MODE SEQUENTIAL: the runtime names the failure (10 end of file, 46 no next record, 47 not
+                # open for input); AT END runs only for 10
+                seq_status = status_var or _fresh_io_var("seqfs")
+                if status_var:
+                    else_body.append(JavaAssignment(
+                        target=status_var, expression=_cobol_call("statusSeq", _str_lit(path))))
+                else:
+                    else_body.append(JavaLocalVarDecl(
+                        java_type=JavaType(basic_type=JavaBasicType.STRING), name=seq_status,
+                        initializer=_cobol_call("statusSeq", _str_lit(path))))
+                at_end_java: list[JavaStatement] = []
+                for s in stmt.at_end_body:
+                    at_end_java.extend(map_cobol_statement(s, program, called_programs))
+                if at_end_java:
+                    else_body.append(JavaIf(
+                        condition=_status_eq(seq_status, "10"), then_body=tuple(at_end_java)))
+            elif status_var or has_at_end or has_inv:
                 if status_var:
                     else_body.append(JavaAssignment(
                         target=status_var, expression=_str_lit(fail_status),
@@ -4890,7 +5778,8 @@ def map_cobol_statement(
                 )
             else:
                 call = _cobol_call(
-                    "write", _str_lit(path), rec_expr, _int_lit(_key_len(fd, program)),
+                    "writeSeq" if _is_sequential_access_keyed(fd) else "write",
+                    _str_lit(path), rec_expr, _int_lit(_key_len(fd, program)),
                 )
             has_inv = bool(stmt.invalid_key_body or stmt.not_invalid_key_body)
             status_var = _bind_status(
@@ -4914,6 +5803,13 @@ def map_cobol_statement(
                 text=f"// OPEN {stmt.mode} {stmt.file_name}",
             ))
         else:
+            for ordinal, offset, length, duplicates in _alternate_specs(fd, program):
+                result.append(JavaMethodCallStatement(call=_cobol_call(
+                    "altKey", _str_lit(path), _int_lit(ordinal), _int_lit(offset), _int_lit(length),
+                    _bool_lit(duplicates))))
+            if certified_binary_record(fd):
+                # packed / binary record bytes: the file is read and written as ISO-8859-1 (one char per byte)
+                result.append(JavaMethodCallStatement(call=_cobol_call("setBinary", _str_lit(path))))
             call = _cobol_call(
                 "open", _str_lit(path), _str_lit(stmt.mode),
                 _int_lit(_open_key_len(fd, program)),
@@ -4941,10 +5837,16 @@ def map_cobol_statement(
             result.append(JavaComment(text=f"// START {stmt.file_name}"))
         else:
             op = stmt.operator or "="
-            call = _cobol_call(
-                "start", _str_lit(path), _str_lit(op),
-                _key_expr(stmt.key, fd, program),
-            )
+            if fd is not None and alternate_ordinal(fd, stmt.key) and not alternate_key_problem(program, fd):
+                call = _cobol_call(
+                    "startAlt", _str_lit(path), _int_lit(alternate_ordinal(fd, stmt.key)), _str_lit(op),
+                    _key_expr(stmt.key, fd, program),
+                )
+            else:
+                call = _cobol_call(
+                    "startSeq" if _is_sequential_access_keyed(fd) else "start", _str_lit(path), _str_lit(op),
+                    _key_expr(stmt.key, fd, program),
+                )
             has_bodies = bool(
                 stmt.invalid_key_body or stmt.not_invalid_key_body
             )
@@ -5005,7 +5907,8 @@ def map_cobol_statement(
                 if rec_expr is None:
                     rec_expr = JavaVariableRef(name=content_var)
                 call = _cobol_call(
-                    "rewrite", _str_lit(path), rec_expr, _int_lit(key_len),
+                    "rewriteSeq" if _is_sequential_access_keyed(fd) else "rewrite",
+                    _str_lit(path), rec_expr, _int_lit(key_len),
                 )
                 cond_status = _bind_status(
                     result, status_field, call, need_expr=has_inv,
@@ -5032,6 +5935,8 @@ def map_cobol_statement(
             if _is_relative(fd):
                 rrn_expr = _key_expr("", fd, program)
                 call = _cobol_call("deleteRelative", _str_lit(path), rrn_expr)
+            elif _is_sequential_access_keyed(fd):
+                call = _cobol_call("deleteSeq", _str_lit(path), _int_lit(_key_len(fd, program)))
             else:
                 call = _cobol_call(
                     "delete", _str_lit(path), _key_expr("", fd, program),
@@ -5225,7 +6130,13 @@ def map_cobol_statement(
 
     elif isinstance(stmt, PerformStatement):
         # Check for VARYING form
-        if stmt.until_condition and stmt.until_condition.startswith("VARYING "):
+        varying_chain = (
+            _varying_clauses(stmt.until_condition)
+            if stmt.until_condition and stmt.until_condition.startswith("VARYING ") else None
+        )
+        if varying_chain is not None and (len(varying_chain) > 1 or stmt.test_after):
+            result.extend(_lower_varying_chain(stmt, varying_chain, program, called_programs))
+        elif stmt.until_condition and stmt.until_condition.startswith("VARYING "):
             # PERFORM VARYING var FROM init BY step UNTIL condition [inline-body]
             # Parse: "VARYING WS-LOOP-CNT FROM 1 BY 1 UNTIL WS-LOOP-CNT > 5"
             parts = stmt.until_condition.split(" FROM ")
@@ -5351,13 +6262,7 @@ def map_cobol_statement(
                 for s in stmt.body:
                     body_stmts.extend(map_cobol_statement(s, program, called_programs))
             elif times_stmt.thru_target:
-                for target in _expand_thru_range(times_stmt, program):
-                    body_stmts.append(JavaMethodCallStatement(
-                        call=JavaMethodCall(
-                            method_name=_paragraph_method_name(program, target),
-                            arguments=(),
-                        )
-                    ))
+                body_stmts.extend(_thru_calls(times_stmt, program))
             elif stmt.paragraph_name:
                 body_stmts.append(JavaMethodCallStatement(
                     call=JavaMethodCall(
@@ -5419,13 +6324,7 @@ def map_cobol_statement(
         elif stmt.thru_target:
             # PERFORM <first> THRU <last> — execute every paragraph from
             # <first> through <last> inclusive, in source order.
-            for target in _expand_thru_range(stmt, program):
-                result.append(JavaMethodCallStatement(
-                    call=JavaMethodCall(
-                        method_name=_paragraph_method_name(program, target),
-                        arguments=(),
-                    )
-                ))
+            result.extend(_thru_calls(stmt, program))
         else:
             # Simple PERFORM → method call
             result.append(JavaMethodCallStatement(
@@ -5642,7 +6541,10 @@ def map_cobol_data_items_to_fields(
             default = '"' + _java_quote(view.initial) + '"'
         else:
             default = map_pic_to_java_default(item)
-        if dimensions:
+        if item.edit_pic and not dimensions:
+            java_type = element_type
+            initializer = _edited_default(item)
+        elif dimensions:
             java_type = _array_java_type(element_type, dimensions)
             initializer = _array_initializer(element_type, dimensions, default)
         else:
@@ -5662,6 +6564,18 @@ def map_cobol_data_items_to_fields(
             is_static=True,
             format_width=item.format_width if item.is_numeric else 0,
         ))
+    declared = {f.name for f in fields}
+    for item in items:
+        for index_name in item.indexed_by:
+            java_index = index_name.replace("-", "_")
+            if java_index not in declared:
+                declared.add(java_index)
+                fields.append(JavaField(
+                    java_type=JavaType(basic_type=JavaBasicType.INT),
+                    name=java_index,
+                    initializer=JavaLiteral(value="0"),
+                    is_static=True,
+                ))
     fields.extend(_redefines_buffer_fields(plan))
     return tuple(fields)
 
@@ -5865,6 +6779,22 @@ def map_cobol_program_to_java(
                 fields = fields + (link_field,)
                 existing.add(link_field.name)
 
+    # GO TO: certified programs run their paragraphs through CobolFlow (control_flow.goto_plan_reasons)
+    from engine.transformation.control_flow import goto_plan_reasons, has_goto
+
+    goto_mode = has_goto(program.paragraphs) and not goto_plan_reasons(
+        program.paragraphs, bool(program.linkage_section))
+    _state().goto_mode = goto_mode
+    if goto_mode:
+        table = ", ".join(
+            f"() -> {_paragraph_method_name(program, para.name)}()" for para in program.paragraphs)
+        fields = tuple(fields) + (JavaField(
+            java_type=JavaType(class_name="CobolFlow.Para[]"),
+            name=_PARAGRAPH_TABLE,
+            initializer=JavaVariableRef(name=f"new CobolFlow.Para[]{{{table}}}"),
+            is_static=True,
+        ),)
+
     # Map methods from paragraphs
     methods: list[JavaMethod] = []
     for para in program.paragraphs:
@@ -5895,6 +6825,10 @@ def map_cobol_program_to_java(
     # was not CALLed, then the fall-through chain.
     # Lowered afresh per method so generated locals stay unique per class.
     def _entry_body() -> list[JavaStatement]:
+        if goto_mode:
+            return [JavaMethodCallStatement(call=JavaMethodCall(
+                method_name="CobolFlow.program",
+                arguments=(JavaVariableRef(name=_PARAGRAPH_TABLE),)))]
         state = _state()
         state.main_entry = True
         try:

@@ -59,8 +59,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Any, Iterable, Mapping
 
 from engine.transformation.copybook_resolver import (
     AmbiguousCopybookError,
@@ -68,8 +69,10 @@ from engine.transformation.copybook_resolver import (
     ResolvedCopybook,
     resolve_copybook,
 )
+from engine.transformation.copy_origins import CopyHop, CopyOriginMap, OriginBuilder, OriginSpan
 from engine.transformation.ir import CobolProgram, DataItem
 from engine.transformation.source_format import compiler_visible_text
+from enterprise.discovery import copy_replacing
 
 INTEGRATION = __doc__
 
@@ -99,6 +102,12 @@ class CopybookModel:
     name: str  # copybook name as referenced by COPY (upper-cased stem)
     source_path: str  # resolved .cpy file (provenance)
     records: tuple[DataItem, ...] = ()
+    #: Origin of every line of the expanded text this model was parsed from (nested COPY, REPLACING).
+    #: Provenance only: excluded from equality and repr so models compare and serialise as before.
+    origins: CopyOriginMap | None = dataclass_field(default=None, compare=False, repr=False)
+    #: Where each data-description entry was read (``parse_trace.DeclarationFrame``; ``start`` indexes the expanded
+    #: text ``origins`` describes).  Provenance only, like ``origins``: excluded from equality and repr.
+    declarations: tuple[Any, ...] = dataclass_field(default=(), compare=False, repr=False)
 
 
 def parse_copybook(path: str | Path) -> CopybookModel:
@@ -260,15 +269,42 @@ def _find_copy_statements(text: str) -> list[tuple[int, int, str]]:
     return spans
 
 
+# Nested COPY expansion is bounded: a few tiny members that COPY each other twice per level would otherwise
+# expand to an exponential amount of text (a decompression-bomb shape).  Exceeding either limit is an ERROR.
+MAX_COPY_DEPTH = 32
+MAX_EXPANDED_CHARS = 4_000_000
+_MIN_READ_COST = 16_384  # so at most ~244 member reads per expansion, however small the members
+
+
+def _file_lines(file: str, via: tuple[CopyHop, ...], first_line: int):  # noqa: ANN202 - origin callback
+    """Origin callback for text read from ``file`` whose first line segment is ``first_line``."""
+    return lambda k: OriginSpan(file, first_line + k, via)
+
+
 def _expand_copybook_text(
     path: Path,
     search_dirs: tuple[Path, ...],
     chain: tuple[str, ...],
     diagnostics: list[CopybookDiagnostic],
+    _budget: list[int] | None = None,
 ) -> str:
+    """Copybook text with every nested COPY statement expanded (see ``_expand_copybook_traced``)."""
+    return _expand_copybook_traced(path, search_dirs, chain, diagnostics, _budget)[0]
+
+
+def _expand_copybook_traced(
+    path: Path,
+    search_dirs: tuple[Path, ...],
+    chain: tuple[str, ...],
+    diagnostics: list[CopybookDiagnostic],
+    _budget: list[int] | None = None,
+    via: tuple[CopyHop, ...] = (),
+) -> tuple[str, CopyOriginMap]:
     """Copybook text with every nested COPY statement replaced by the expanded
     text of its target, at the statement's own position (group hierarchy and
-    sibling order are preserved).
+    sibling order are preserved), plus the :class:`CopyOriginMap` saying which
+    file and line every expanded line came from.  ``via`` holds the COPY
+    statements the top-level call was itself reached through (outermost first).
 
     Fail-closed contract — a nested target that is missing, ambiguous,
     unreadable (filesystem error *or* non-UTF-8 decode failure), or part
@@ -281,6 +317,15 @@ def _expand_copybook_text(
     reports it verbatim as ``COPYBOOK_UNREADABLE``.
     """
     stem = path.stem.upper()
+    here = path.as_posix()
+    nothing = CopyOriginMap((OriginSpan(here, 1, via),))  # the empty text: one empty line
+    budget = _budget if _budget is not None else [MAX_EXPANDED_CHARS]
+    if len(chain) >= MAX_COPY_DEPTH or budget[0] <= 0:
+        diagnostics.append(CopybookDiagnostic(
+            level="ERROR", code="COPYBOOK_EXPANSION_LIMIT",
+            message=f"COPY expansion limit reached at copybook {stem} (depth {len(chain)}, "
+                    f"at most {MAX_COPY_DEPTH} levels and {MAX_EXPANDED_CHARS} characters in total)"))
+        return "", nothing
     try:
         text = _strip_sequence_numbers(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError) as exc:
@@ -295,11 +340,17 @@ def _expand_copybook_text(
                 message=f"Copybook {stem} at {path}: {exc}",
             )
         )
-        return ""
+        return "", nothing
 
+    budget[0] -= max(len(text), _MIN_READ_COST)  # every member read costs something, however small
     spans = _find_copy_statements(text)
+    builder = OriginBuilder()
     if not spans:
-        return text
+        builder.add(text, _file_lines(here, via, 1))
+        return text, builder.build()
+
+    def line_of(offset: int) -> int:
+        return text.count("\n", 0, offset) + 1
 
     masked = _mask_comments(text)
     pieces: list[str] = []
@@ -318,6 +369,7 @@ def _expand_copybook_text(
             cursor = end
             continue
         pieces.append(text[cursor:start])
+        builder.add(text[cursor:start], _file_lines(here, via, line_of(cursor)))
         cursor = end
         target_key = target.upper()
         if target_key == stem or target_key in chain:
@@ -357,16 +409,19 @@ def _expand_copybook_text(
                 )
             )
             continue
-        pieces.append(
-            _apply_replacing(
-                _expand_copybook_text(
-                    resolved.path, search_dirs, (*chain, stem), diagnostics
-                ),
-                tuple(pairs),
-            )
+        hop = CopyHop(here, line_of(start), target)
+        child, child_origins = _expand_copybook_traced(
+            resolved.path, search_dirs, (*chain, stem), diagnostics, budget, (*via, hop)
         )
+        replaced = _apply_replacing(child, tuple(pairs))
+        pieces.append(replaced)
+        if replaced.count("\n") == child.count("\n"):
+            builder.add(replaced, lambda k, _lines=child_origins.lines: _lines[k])
+        else:  # a replacement text with newlines: no member line can be named, only the COPY statement
+            builder.add(replaced, lambda _k, _hop=hop: OriginSpan(_hop.file, _hop.line, via, exact=False))
     pieces.append(text[cursor:])
-    return "".join(pieces)
+    builder.add(text[cursor:], _file_lines(here, via, line_of(cursor)))
+    return "".join(pieces), builder.build()
 
 
 def collect_copybook_texts(
@@ -481,24 +536,16 @@ def _strip_sequence_numbers(text: str) -> str:
 # ---------------------------------------------------------------------------
 #
 # ``COPY x REPLACING ==&TAG== BY ==WS-NAME== …`` is the standard mechanism
-# for parameterized copybooks.  Initially the expansion consumed the
-# clause span but never applied it: pseudo-text names are not
-# valid data-names, so the copybook's entries parsed to nothing and the
-# program silently lost every declaration while generation reported
-# ``success=True`` (plan READY, capability SUPPORTED).  The clause grammar
-# below is the single source of truth for what is applied; anything it
-# cannot apply fails closed with an explicit diagnostic naming
-# ``REPLACING`` — an unapplied clause is never allowed to proceed
-# silently.  The capability analyzer imports the same parser so its
-# verdict can never drift from what materialization actually does.
-
-_REPLACING_KEYWORD = re.compile(r"\bREPLACING\b", re.IGNORECASE)
-_BY_KEYWORD = re.compile(r"\bBY\b", re.IGNORECASE)
-_COBOL_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
-# Phrase forms of the clause we do not implement (IBM/enterprise
-# extensions).  They are recognised only to fail closed with a diagnostic
-# naming them — never applied partially, never silently dropped.
-_UNSUPPORTED_REPLACING_PHRASES = ("LEADING", "TRAILING", "PARTIAL")
+# for parameterized copybooks.  The clause grammar itself lives in the one
+# shared module ``enterprise.discovery.copy_replacing`` (layer 4, acceptance
+# criterion 8): discovery's scanner reads the very same parser, so what
+# materialization applies and what discovery records can never disagree.
+# ``_parse_replacing_clause`` below is this module's face of it — same
+# signature, same fail-closed contract: anything the grammar cannot apply
+# fails with an explicit diagnostic naming ``REPLACING`` — an unapplied
+# clause is never allowed to proceed silently.  The capability analyzer
+# imports the same parser so its verdict can never drift from what
+# materialization actually does.
 
 
 def _parse_replacing_clause(
@@ -519,92 +566,14 @@ def _parse_replacing_clause(
     phrases, ``+``/``-`` prefixed operands, literal (quoted) operands — a
     pattern that lives inside quotes can never be matched safely by the
     unquoted-text substitution, so it is never applied.
+
+    The grammar is :func:`enterprise.discovery.copy_replacing.parse_clause`
+    (the one REPLACING parser, shared with discovery); this wrapper keeps
+    the engine's contract — partial pairs beside the first refusal —
+    without owning a second copy of the rules.
     """
-    match = _REPLACING_KEYWORD.search(stmt)
-    if not match:
-        return [], None
-    body = stmt.rstrip()
-    if body.endswith("."):
-        body = body[:-1]
-    length = len(body)
-    pos = match.end()
-    pairs: list[tuple[str, str]] = []
-
-    def _skip_ws(i: int) -> int:
-        while i < length and body[i] in " \t\r\n":
-            i += 1
-        return i
-
-    def _read_operand(i: int) -> tuple[str | None, int, tuple[str, str] | None]:
-        if i >= length:
-            return None, i, (
-                "COPYBOOK_REPLACING_MALFORMED",
-                "REPLACING clause ended where an operand was expected",
-            )
-        ch = body[i]
-        if ch in "+-":
-            return None, i, (
-                "COPYBOOK_REPLACING_UNSUPPORTED",
-                f"REPLACING prefixed operand {ch!r} is not applied",
-            )
-        if ch in "'\"":
-            return None, i, (
-                "COPYBOOK_REPLACING_UNSUPPORTED",
-                "REPLACING literal (quoted) operand is not applied",
-            )
-        if body.startswith("==", i):
-            end = body.find("==", i + 2)
-            if end < 0:
-                return None, i, (
-                    "COPYBOOK_REPLACING_MALFORMED",
-                    "REPLACING pseudo-text operand is not terminated by ==",
-                )
-            operand = body[i + 2 : end].strip()
-            if not operand:
-                return None, i, (
-                    "COPYBOOK_REPLACING_MALFORMED",
-                    "REPLACING pseudo-text operand is empty",
-                )
-            return operand, end + 2, None
-        word_match = _COBOL_WORD.match(body, i)
-        if not word_match:
-            return None, i, (
-                "COPYBOOK_REPLACING_MALFORMED",
-                f"REPLACING clause has an unexpected token {body[i:i + 12]!r}",
-            )
-        word = word_match.group(0)
-        if word.upper() in _UNSUPPORTED_REPLACING_PHRASES:
-            return None, i, (
-                "COPYBOOK_REPLACING_UNSUPPORTED",
-                f"REPLACING {word.upper()} phrase is not applied",
-            )
-        return word, word_match.end(), None
-
-    while True:
-        pos = _skip_ws(pos)
-        if pos >= length:
-            break
-        left, pos, error = _read_operand(pos)
-        if error:
-            return pairs, error
-        pos = _skip_ws(pos)
-        by_match = _BY_KEYWORD.match(body, pos)
-        if not by_match:
-            return pairs, (
-                "COPYBOOK_REPLACING_MALFORMED",
-                "REPLACING clause is missing the BY keyword between operands",
-            )
-        pos = _skip_ws(by_match.end())
-        right, pos, error = _read_operand(pos)
-        if error:
-            return pairs, error
-        pairs.append((left, right))
-    if not pairs:
-        return pairs, (
-            "COPYBOOK_REPLACING_MALFORMED",
-            "REPLACING clause contains no operand pairs",
-        )
-    return pairs, None
+    clause = copy_replacing.parse_clause(stmt)
+    return list(clause.pairs), clause.error
 
 
 def _apply_replacing(text: str, pairs: tuple[tuple[str, str], ...]) -> str:
@@ -683,11 +652,16 @@ def _parse_copybook_expanded(
     from engine.transformation.cobol_parser import CobolParser
 
     src = Path(path)
-    text = _expand_copybook_text(src, search_dirs, (), diagnostics)
-    text = _apply_replacing(text, replacing)
-    items = CobolParser().parse_data_description_lines(text.splitlines())
+    text, origins = _expand_copybook_traced(src, search_dirs, (), diagnostics)
+    replaced = _apply_replacing(text, replacing)
+    if replaced.count("\n") != text.count("\n"):  # the clause's own text split lines: no line can be named
+        origins = CopyOriginMap(tuple(
+            OriginSpan(src.as_posix(), 1, (), exact=False) for _ in range(replaced.count("\n") + 1)))
+    parser = CobolParser()
+    items = parser.parse_data_description_lines(replaced.splitlines(), base=0, section="copybook")
     return CopybookModel(
-        name=src.stem.upper(), source_path=str(src), records=tuple(items)
+        name=src.stem.upper(), source_path=str(src), records=tuple(items), origins=origins,
+        declarations=tuple(parser.last_trace.declarations),
     )
 
 
@@ -855,7 +829,7 @@ def _unit_replacing_pairs(
     pairs_by_target: dict[str, tuple[tuple[str, str], ...]] = {}
     errors: list[tuple[str, str, str]] = []
     source = unit.source_text or ""
-    if not source or not _REPLACING_KEYWORD.search(source):
+    if not source or not copy_replacing.has_replacing(source):
         return pairs_by_target, errors
     masked = _mask_comments(source)
     for start, end, target in _find_copy_statements(source):
@@ -870,7 +844,7 @@ def _unit_replacing_pairs(
 
 
 def prepare_application_copybooks(
-    application, source_root=None
+    application, source_root=None, orders=()
 ) -> CopybookPreparation:
     """Resolve + parse + merge copybooks for a discovered application.
 
@@ -913,7 +887,7 @@ def prepare_application_copybooks(
         if parent.is_dir() and parent not in search_dirs:
             search_dirs.append(parent)
     resolved, missing = resolve_application_copybooks(
-        tuple(refs), tuple(search_dirs)
+        tuple(refs), tuple(search_dirs), orders=orders
     )
     diagnostics: list[CopybookDiagnostic] = [
         CopybookDiagnostic(
@@ -953,12 +927,21 @@ def prepare_application_copybooks(
 
     models: dict[str, CopybookModel] = {}
     program_models: dict[tuple[str, str], CopybookModel] = {}
+    # A copybook name that per-program library orders resolved to DIFFERENT
+    # files is program-specific: each program merges its own file's model and
+    # no shared class is planned for the name (same treatment as a REPLACING
+    # parse), so one program's pick never leaks into another's layout.
+    paths_by_name: dict[str, set[str]] = {}
+    for ref in resolved:
+        paths_by_name.setdefault(ref.copybook_name.upper(), set()).add(str(ref.path))
+    divergent = {name for name, paths in paths_by_name.items() if len(paths) > 1}
     for ref in resolved:
         key = ref.copybook_name.upper()
         pair_key = (ref.program_id.upper(), key)
         pairs = unit_pairs.get(pair_key)
-        cache: dict = program_models if pairs else models
-        cache_key: object = pair_key if pairs else key
+        program_specific = bool(pairs) or key in divergent
+        cache: dict = program_models if program_specific else models
+        cache_key: object = pair_key if program_specific else key
         if cache_key in cache:
             continue
         try:

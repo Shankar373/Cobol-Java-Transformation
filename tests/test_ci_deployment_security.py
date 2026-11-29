@@ -31,6 +31,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.bash_support import posix_bash
+
 REPO = Path(__file__).resolve().parent.parent
 SUPPLY_CHAIN = REPO / ".github" / "workflows" / "supply-chain.yml"
 VERIFY_PROD = REPO / "scripts" / "deploy" / "verify-production.sh"
@@ -98,6 +100,8 @@ class TestSupplyChainPipesFailClosed:
                 )
 
 
+
+
 class TestVerifyProductionPropagatesProbeFailure:
     @staticmethod
     def _executable_lines(text: str) -> list[str]:
@@ -158,14 +162,14 @@ class TestVerifyProductionPropagatesProbeFailure:
             f'{probe_cmd}; rc=$?; touch /tmp/.bl144-probe;'
             " rm -f /tmp/.bl144-probe; exit $rc"
         )
-        proc = subprocess.run(["bash", "-c", script], capture_output=True)
+        proc = subprocess.run([posix_bash(), "-c", script], capture_output=True)
         assert (proc.returncode != 0) is expect_fail
 
     @pytest.mark.parametrize("probe_cmd", ["false | grep -q probe"])
     def test_old_idiom_masks_failure(self, probe_cmd):
         """Documents WHY the old pattern was a defect (red evidence)."""
         script = f'{probe_cmd}; rm -f /tmp/.bl144-never-there'
-        proc = subprocess.run(["bash", "-c", script], capture_output=True)
+        proc = subprocess.run([posix_bash(), "-c", script], capture_output=True)
         assert proc.returncode == 0, (
             "expected the old `; rm` tail to mask the failure"
         )

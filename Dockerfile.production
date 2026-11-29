@@ -7,6 +7,8 @@
 #     scripts/deploy/build-production.sh
 #
 # What this image is NOT:
+#   * not a Docker client: no CLI, no daemon socket (sandbox calls go to the
+#     sandbox-worker through a `docker` shim - see below)
 #   * not a build image (no JDK/Maven/GnuCOBOL inside)
 #   * not a frontend server (serve frontend/dist from the reverse proxy
 #     or a static host — see deployment/nginx/systemaops.conf)
@@ -16,32 +18,23 @@
 # Pinned by digest 2026-10-08 (workstream-5 supply-chain hardening).
 # Same tag content as python:3.11-slim-bookworm; digest makes it immutable.
 # Refresh with: docker buildx imagetools inspect python:3.11-slim-bookworm
-FROM python:3.11-slim-bookworm@sha256:0a310eeecf4e1f5a0743f9a6520c90c88d089c903ca5fd283f501e3a805f5f89 AS base
+FROM python:3.11-slim-bookworm@sha256:a83ba18aef0f865b1a4a611c2cf460fe446f2795673bbb9fe43be570439e3b39 AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
 
-# docker CLI only (the engine shells out to `docker run` for the sandbox).
-# No daemon inside this container: /var/run/docker.sock is provided at
-# deploy time — see docker-compose.production.yml and
-# docs/security/PRODUCTION_SECURITY.md (socket risk + mitigations).
-# Debian bookworm ships no `docker-cli` package, so take the official
-# static client binary (CLI only, no daemon) instead of the fat docker.io.
-ARG DOCKER_CLI_VERSION=27.3.1
-# SHA-256 of the official static tarball, pinned 2026-10-08 (R9):
-#   curl -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-27.3.1.tgz | sha256sum
-ARG DOCKER_CLI_SHA256=9b4f6fe406e50f9085ee474c451e2bb5adb119a03591f467922d3b4e2ddf31d3
+# No Docker CLI and no daemon socket in this image (G-01, ADR-0015). The
+# engine still runs `docker ...`; this image's `docker` is a small shim
+# (engine/sandbox/shim.py) that sends HMAC-signed requests to the
+# sandbox-worker service, which alone holds the socket and enforces
+# engine/sandbox/policy.py. It fails closed (exit 125) when the worker or
+# its key is not configured.
 RUN apt-get update -qq && \
     apt-get install -y --no-install-recommends ca-certificates curl && \
     rm -rf /var/lib/apt/lists/* && \
-    curl -fsSL "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_CLI_VERSION}.tgz" \
-      -o /tmp/docker.tgz && \
-    echo "${DOCKER_CLI_SHA256}  /tmp/docker.tgz" | sha256sum -c - && \
-    tar -xzf /tmp/docker.tgz -C /tmp docker/docker && \
-    install -m 0755 /tmp/docker/docker /usr/local/bin/docker && \
-    rm -rf /tmp/docker /tmp/docker.tgz && \
-    docker --version
+    printf '#!/bin/sh\nexec /usr/local/bin/python -I /app/engine/sandbox/shim.py "$@"\n' > /usr/local/bin/docker && \
+    chmod 0755 /usr/local/bin/docker
 
 # Non-root service user. UID/GID are fixed so host volume permissions
 # (data/, workspaces/) are predictable — see docs/deployment/PRODUCTION.md.
@@ -63,6 +56,7 @@ RUN pip install --no-cache-dir --require-hashes -r /app/requirements.lock && \
 # (no tests/, no test-artifacts/, no frontend/, no local data/*.db).
 COPY api/ /app/api/
 COPY engine/ /app/engine/
+COPY enterprise/ /app/enterprise/
 COPY contracts/ /app/contracts/
 COPY fixtures/ /app/fixtures/
 COPY scripts/record_docker_image_provenance.py /app/scripts/record_docker_image_provenance.py

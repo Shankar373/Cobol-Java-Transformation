@@ -1,27 +1,20 @@
 ## Docker socket exposure (hardening note)
 
-The production compose file mounts `/var/run/docker.sock` into the API container
-so the COBOL oracle lane can invoke the host daemon. This grants the API
-process effective host-level Docker control and is an accepted risk for the
-certified oracle workflow.
+**Superseded 2026-11-29 (`55aa5c4`, ADR-0015).** The production compose file no longer mounts `/var/run/docker.sock` into
+the API container, and the API image no longer contains the Docker CLI. Only the `sandbox-worker` service mounts the
+socket; it accepts HMAC-signed requests on an internal network and runs only commands that
+`engine/sandbox/policy.py` allows (and rebuilds itself), so a compromised API can no longer start a privileged container,
+mount the host, use another image or reach any other docker verb.
 
-Mitigations already in place:
-- API image runs as non-root uid 10001 with `group_add` set to the socket's
-  group (`DOCKER_GID` is required by compose — no root-group default — and
-  detected from the socket by `start-production.sh`), `cap_drop: ALL`; container hardening flags (`no-new-privileges`, `--cap-drop ALL`) apply
-  to sandbox containers via `engine/execution/container_hardening.py`.
-- Only the six sandbox image names are invoked; no arbitrary image pull/run is
-  exposed through the API.
+Read: [ADR-0015](../decisions/ADR-0015_SANDBOX_WORKER.md), [threat model](SANDBOX_WORKER_THREAT_MODEL.md),
+[operations](../operations/SANDBOX_WORKER.md).
 
-If your policy forbids socket mounting:
-1. Run the API process directly on the Docker host (no container) so it uses the
-   local daemon without a socket mount, or
-2. Provide a scoped Docker proxy (e.g. `tecnativa/docker-socket-proxy`) that
-   permits only `CONTAINERS`/`IMAGES`/`EXEC` on the allowed sandbox images, and
-   point `DOCKER_HOST` at it. The proxy must still expose the six sandbox images.
+What this is not: the worker is still root-equivalent if it is itself compromised, a bind-source race remains (G-33), the
+channel is not encrypted (G-34), and the new topology has not yet been run against a live daemon or in CI (G-35). The
+previous accepted-risk note and the `tecnativa/docker-socket-proxy` suggestion are retired: a verb/path proxy cannot
+refuse `Privileged: true` inside `POST /containers/create`.
 
-Never grant the API container `--privileged` or a writable socket on an
-untrusted host. Re-evaluate this decision per deployment; it is a documented
-accepted risk, not a silently enabled default. A socket proxy that
-allows only `run`/`rm`/`inspect` of the sandbox images is the recommended
-next step (owner/infrastructure decision; not implemented).
+Still true and unchanged: sandbox containers run non-root (uid 10001), `--cap-drop ALL`, `no-new-privileges`, no network,
+memory/CPU/pid limits via `engine/execution/container_hardening.py`. Never grant any service `--privileged` or a writable
+socket on an untrusted host. Policy for hosts that forbid even the worker's socket: rootless Docker or a remote sandbox
+host behind the worker (owner/infrastructure decision, `OWNER_DECISIONS.md` row 3).

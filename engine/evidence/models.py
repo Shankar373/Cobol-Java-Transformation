@@ -257,6 +257,38 @@ def canonical_evidence_graph(manifest: EvidenceManifest) -> dict[str, Any]:
     - ``verdict_evidence``: derivation *output*, never an input to derivation.
     - ``sealed_hash``: the seal itself.
     """
+    graph = _canonical_core(manifest)
+    if manifest.graph_traceability:
+        # Knowledge-graph lineage (Layer 3): present only when the run was traced, so every manifest without it keeps
+        # the exact hash it always had.
+        graph["graph_traceability"] = dict(manifest.graph_traceability)
+    if manifest.dialect_profiles:
+        # Layer 4: the discovery DialectProfile each source file was read under (file -> profile_id); present only
+        # when the run recorded them, so every manifest without it keeps the exact hash it always had.
+        graph["dialect_profiles"] = dict(manifest.dialect_profiles)
+    if manifest.semantic_facts:
+        # Layer 5: the content addresses of the semantic-facts document the run was read under; present only when the
+        # run recorded them, so every manifest without it keeps the exact hash it always had.
+        graph["semantic_facts"] = dict(manifest.semantic_facts)
+    if manifest.application_ir:
+        # Layer 6: the content address of the Application IR projected from those facts (conditional key, as above).
+        graph["application_ir"] = dict(manifest.application_ir)
+    if manifest.capability_analysis:
+        # Layer 7: the IR-keyed capability record of the analysis the run rests on (conditional key, as above).
+        graph["capability_analysis"] = dict(manifest.capability_analysis)
+    if manifest.transformation_plan:
+        # Layer 8: the record of the transformation plan the run was generated from (conditional key, as above).
+        graph["transformation_plan"] = dict(manifest.transformation_plan)
+    if manifest.java_generation:
+        # Layer 9: the record of the Java generation that plan authorised (conditional key, as above).
+        graph["java_generation"] = dict(manifest.java_generation)
+    if manifest.build_artifact:
+        # Layer 10: the content address of the jar the build produced and of the project it was built from (conditional key).
+        graph["build_artifact"] = dict(manifest.build_artifact)
+    return graph
+
+
+def _canonical_core(manifest: EvidenceManifest) -> dict[str, Any]:
     return {
         "manifest_version": manifest.manifest_version,
         "run_id": manifest.run_id.value,
@@ -284,6 +316,19 @@ def canonical_evidence_graph(manifest: EvidenceManifest) -> dict[str, Any]:
                 "compiler_version": manifest.oracle_identity.compiler_version,
                 "preprocessor_version": manifest.oracle_identity.preprocessor_version,
                 "base_image": manifest.oracle_identity.base_image,
+                # Layer 4 (acceptance criterion 10): how the oracle compiled, recorded
+                # beside the identity.  Present only when observed, so every manifest
+                # that predates Layer 4 keeps the exact seal it always had (the
+                # conditional-key pattern used for graph_traceability).
+                **{
+                    key: value
+                    for key, value in (
+                        ("std", manifest.oracle_identity.std),
+                        ("format_flag", manifest.oracle_identity.format_flag),
+                        ("profile_id", manifest.oracle_identity.profile_id),
+                    )
+                    if value is not None
+                },
             }
             if manifest.oracle_identity is not None else None
         ),
@@ -396,6 +441,32 @@ class EvidenceManifest:
     comparison_evidence: tuple[ComparisonEvidence, ...]
     verdict_evidence: VerdictEvidence | None = None
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    # Knowledge-graph lineage as sorted (key, value) string pairs: ``graph_id`` (the discovery graph the run was
+    # derived from) and ``traceability_overlay_id`` (the generated-from overlay).  Empty when the run was not traced;
+    # covered by the seal when present.
+    graph_traceability: tuple[tuple[str, str], ...] = ()
+    # Layer 4: ``(file, profile_id)`` pairs, sorted by file, of the discovery ``DialectProfile`` each COBOL source
+    # file was read under.  Empty when the run was not tied to profiles; covered by the seal when present.
+    dialect_profiles: tuple[tuple[str, str], ...] = ()
+    # Layer 5: sorted (key, value) pairs binding the run to its semantic-facts document: ``semantic_id``,
+    # ``facts_digest``, ``graph_id`` ("" when the run had no graph) and ``profiles_digest`` (sha256 of the canonical
+    # ``dialect_profiles``).  Empty when the run recorded none; covered by the seal when present.
+    semantic_facts: tuple[tuple[str, str], ...] = ()
+    # Layer 6: sorted (key, value) pairs ``ir_id`` and ``semantic_id`` of the Application IR projected from the recorded
+    # semantic facts.  Empty when none was recorded; covered by the seal when present.
+    application_ir: tuple[tuple[str, str], ...] = ()
+    # Layer 7: sorted (key, value) pairs of the capability record (``engine.modernization.capability_record.KEYS``): the report,
+    # IR, plan and source tree hash the analysis rested on.  Empty when none was recorded; covered by the seal when present.
+    capability_analysis: tuple[tuple[str, str], ...] = ()
+    # Layer 8: sorted (key, value) pairs of the plan record (``engine.modernization.plan_record.KEYS``): the plan, capability record and
+    # source tree hash the generation rested on.  Empty when none was recorded; covered by the seal when present.
+    transformation_plan: tuple[tuple[str, str], ...] = ()
+    # Layer 9: sorted (key, value) pairs of the generation record (``engine.modernization.generation_record.KEYS``): the generated tree,
+    # program-to-class map and plan record it rested on.  Empty when none was recorded; covered by the seal when present.
+    java_generation: tuple[tuple[str, str], ...] = ()
+    # Layer 10: sorted (key, value) pairs of the build-artifact record (``engine.candidate.build_record.KEYS``): the jar built and
+    # executed, and the project tree it was built from.  Empty when no build succeeded; covered by the seal when present.
+    build_artifact: tuple[tuple[str, str], ...] = ()
     # Seal captured at construction. Integrity validation recomputes the
     # canonical graph and compares it against this seal, so any in-place
     # mutation of evidence after construction is detected. Not part of the
@@ -454,6 +525,24 @@ class EvidenceManifest:
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for storage."""
+        # Layer 4 (acceptance criterion 10): the compile-record fields are included
+        # only when observed, so a manifest without them serialises exactly as it
+        # always did.
+        oracle_identity: dict[str, Any] | None = None
+        if self.oracle_identity is not None:
+            oracle_identity = {
+                "oracle_id": self.oracle_identity.oracle_id,
+                "image_digest": self.oracle_identity.image_digest,
+                "compiler_version": self.oracle_identity.compiler_version,
+            }
+            for key, value in (
+                ("std", self.oracle_identity.std),
+                ("format_flag", self.oracle_identity.format_flag),
+                ("profile_id", self.oracle_identity.profile_id),
+            ):
+                if value is not None:
+                    oracle_identity[key] = value
+
         return {
             "manifest_version": self.manifest_version,
             "run_id": self.run_id.value,
@@ -464,11 +553,7 @@ class EvidenceManifest:
                 "file_count": self.source_identity.file_count,
                 "total_size_bytes": self.source_identity.total_size_bytes,
             },
-            "oracle_identity": {
-                "oracle_id": self.oracle_identity.oracle_id if self.oracle_identity else None,
-                "image_digest": self.oracle_identity.image_digest if self.oracle_identity else None,
-                "compiler_version": self.oracle_identity.compiler_version if self.oracle_identity else None,
-            } if self.oracle_identity else None,
+            "oracle_identity": oracle_identity,
             "execution_count": len(self.execution_evidence),
             "artifact_count": len(self.artifact_evidence),
             "comparison_count": len(self.comparison_evidence),

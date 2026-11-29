@@ -341,6 +341,7 @@ kubeconfig
 *.sql
 # Managed workload fixtures must be tracked despite the *.sql ignore above.
 !fixtures/**/*.sql
+!tests/fixtures/**/*.sql
 
 # Logs
 *.log
@@ -446,3 +447,11 @@ tests/verification/evidence/
 # A Windows shell that does not expand %TEMP% creates this directory
 # literally in the working tree (audit CI-F24).
 %TEMP%/
+
+# TypeScript incremental build cache (rewritten by every tsc run)
+*.tsbuildinfo
+
+# Versioned schema migrations are source, not database dumps
+!enterprise/migrations/*.sql
+# Sandbox worker link key (ADR-0015): generated per deployment, never committed
+deployment/secrets/

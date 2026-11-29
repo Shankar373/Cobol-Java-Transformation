@@ -146,6 +146,49 @@ failed verification fails the whole backup). It is manual — no schedule
 in this repo, and CI does not run it. See
 `docs/operations/BACKUP_RECOVERY.md`.
 
+## Upgrading an existing checkpoint store to `SYSTEMAOPS_STORE_KEY`
+
+Needed once per store: production **requires** the key (D4), and a checkpoint
+sealed before it was set carries an unkeyed SHA-256 seal, which the product
+refuses as soon as the key is configured (`seal is unkeyed but
+SYSTEMAOPS_STORE_KEY is configured`). Every pin, materialisation and reuse of
+that application then fails closed. Re-ingesting the application works but is
+not the only option any more: the seal can be upgraded in place.
+
+1. **Stop discovery submissions.** The tool rewrites one file per checkpoint;
+   do not ingest concurrently (an application re-ingest during a migration is
+   not coordinated, same as any other ingest).
+2. **Back up** the workspace first — `./scripts/backup/backup.sh` covers
+   `CONTROL_PLANE_WORKSPACE_DIR`, which holds `<...>/discovery/store`.
+3. **Dry run** (nothing is written; every checkpoint is verified against its
+   recorded hashes):
+
+   ```bash
+   SYSTEMAOPS_STORE_KEY=... python scripts/migrate_checkpoint_seals.py \
+     --store /app/workspaces/discovery/store
+   ```
+
+   Output per checkpoint: `would-migrate` (content verified), `already-keyed`
+   or `refused` with the reason; exit 0, or 1 if anything was refused.
+4. **Apply** the reviewed plan with `--apply` (same command plus `--apply`).
+   Each checkpoint is re-sealed with HMAC-SHA256, re-verified under the key
+   and made read-only again; a failed check restores the original bytes and
+   reports `refused`. `--checkpoint <CP-id>` limits a run to one id.
+5. **Confirm**: `GET /ready` reports `checkpoint_seal` ok, and
+   `POST /discovery/runs/{id}/verify` re-hashes each migrated checkpoint.
+
+Guarantees and limits: the checkpoint id never changes (kind + commit + source
+digest only), so pins and stored artefacts keep pointing at the same data; only
+`checkpoint.json` is rewritten and the new document keeps every previous field
+plus `seal_upgraded_from` (the old seal kind, bound by the new seal). Data that
+cannot be proven — a modified or extra file, a broken unkeyed seal, an
+unreadable `checkpoint.json` — is **refused with its bytes untouched**; the
+operator then re-ingests or repairs that one application. A checkpoint already
+sealed under a *different* key is refused too: this tool never downgrades an
+HMAC seal, so the original key must be available (otherwise the checkpoint must
+be recreated by re-ingesting). No key in the environment is a usage error
+(exit 2), never a silent unkeyed run.
+
 ## Failed-deployment recovery
 
 1. `verify-production.sh` failing after `up -d` → run

@@ -29,6 +29,9 @@ FINDINGS ADDRESSED:
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -44,6 +47,15 @@ from engine.evidence.models import (
 # Violation types
 # ---------------------------------------------------------------------------
 
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def profiles_digest(pairs: tuple[tuple[str, str], ...]) -> str:
+    """sha256 of the canonical JSON of ``(file, profile_id)`` pairs: what ``semantic_facts.profiles_digest`` states."""
+    canonical = json.dumps(sorted([list(pair) for pair in pairs]), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 class ViolationType(Enum):
     """Types of evidence integrity violations."""
     RUN_BINDING_MISMATCH = "run_binding_mismatch"
@@ -52,6 +64,7 @@ class ViolationType(Enum):
     ORACLE_IDENTITY_MISMATCH = "oracle_identity_mismatch"
     IMAGE_IDENTITY_MISMATCH = "image_identity_mismatch"
     ARTIFACT_EXECUTION_MISMATCH = "artifact_execution_mismatch"
+    ARTIFACT_ROLE_MISMATCH = "artifact_role_mismatch"
     COMPARISON_ARTIFACT_MISMATCH = "comparison_artifact_mismatch"
     COMPARATOR_BINDING_MISMATCH = "comparator_binding_mismatch"
     CONTENT_HASH_MISMATCH = "content_hash_mismatch"
@@ -65,6 +78,13 @@ class ViolationType(Enum):
     ORPHAN_ARTIFACT = "orphan_artifact"
     ORPHAN_COMPARISON = "orphan_comparison"
     MALFORMED_EVIDENCE = "malformed_evidence"
+    PROFILE_BINDING_MISMATCH = "profile_binding_mismatch"
+    SEMANTIC_FACTS_BINDING_MISMATCH = "semantic_facts_binding_mismatch"
+    APPLICATION_IR_BINDING_MISMATCH = "application_ir_binding_mismatch"
+    CAPABILITY_ANALYSIS_BINDING_MISMATCH = "capability_analysis_binding_mismatch"
+    TRANSFORMATION_PLAN_BINDING_MISMATCH = "transformation_plan_binding_mismatch"
+    JAVA_GENERATION_BINDING_MISMATCH = "java_generation_binding_mismatch"
+    BUILD_ARTIFACT_BINDING_MISMATCH = "build_artifact_binding_mismatch"
 
 
 #: Comparison results the evidence model accepts. Anything else is
@@ -139,6 +159,13 @@ class EvidenceIntegrityValidator:
 
         # 4. Oracle identity binding (FINDING D)
         violations.extend(self._validate_oracle_binding(manifest))
+        violations.extend(self._validate_profile_binding(manifest))
+        violations.extend(self._validate_semantic_facts_binding(manifest))
+        violations.extend(self._validate_application_ir_binding(manifest))
+        violations.extend(self._validate_capability_analysis_binding(manifest))
+        violations.extend(self._validate_transformation_plan_binding(manifest))
+        violations.extend(self._validate_java_generation_binding(manifest))
+        violations.extend(self._validate_build_artifact_binding(manifest))
 
         # 5. Artifact-execution binding
         violations.extend(self._validate_artifact_execution_binding(manifest))
@@ -305,6 +332,269 @@ class EvidenceIntegrityValidator:
         return violations
 
     # ------------------------------------------------------------------
+    # Layer 4: dialect profile binding
+    # ------------------------------------------------------------------
+
+    def _validate_profile_binding(self, manifest: EvidenceManifest) -> list[IntegrityViolation]:
+        """Recorded dialect profiles must be well formed and agree with the oracle identity.
+
+        Each pair is a (file, sha256 profile id), files unique; an oracle ``profile_id`` must be one of the recorded
+        ids when any are recorded.  A manifest without profiles is unaffected (the seal already covers the pairs).
+        """
+        pairs = manifest.dialect_profiles
+        violations: list[IntegrityViolation] = []
+        if not pairs:
+            return violations
+        files = [file for file, _pid in pairs]
+        for index, (file, profile_id) in enumerate(pairs):
+            if not file or not _SHA256_HEX.fullmatch(profile_id):
+                violations.append(IntegrityViolation(
+                    violation_type=ViolationType.PROFILE_BINDING_MISMATCH,
+                    description=f"dialect_profiles[{index}] is not a (file, sha256 profile id) pair",
+                    field_path=f"dialect_profiles[{index}]",
+                    expected="non-empty file and 64-hex profile id",
+                    actual=f"{file!r}: {profile_id!r}",
+                ))
+        if len(set(files)) != len(files):
+            violations.append(IntegrityViolation(
+                violation_type=ViolationType.PROFILE_BINDING_MISMATCH,
+                description="dialect_profiles names a file more than once",
+                field_path="dialect_profiles",
+                expected="one profile id per file",
+                actual=str(sorted(files)),
+            ))
+        oracle_profile = manifest.oracle_identity.profile_id if manifest.oracle_identity is not None else None
+        if oracle_profile is not None and oracle_profile not in {pid for _file, pid in pairs}:
+            violations.append(IntegrityViolation(
+                violation_type=ViolationType.PROFILE_BINDING_MISMATCH,
+                description=f"oracle identity profile_id '{oracle_profile}' is not one of the recorded dialect profiles",
+                field_path="oracle_identity.profile_id",
+                expected="a profile id recorded in dialect_profiles",
+                actual=oracle_profile,
+            ))
+        return violations
+
+    # ------------------------------------------------------------------
+    # Layer 5: semantic-facts binding
+    # ------------------------------------------------------------------
+
+    _SEMANTIC_KEYS = ("facts_digest", "graph_id", "profiles_digest", "semantic_id")
+
+    def _validate_semantic_facts_binding(self, manifest: EvidenceManifest) -> list[IntegrityViolation]:
+        """Recorded semantic-facts addresses must be well formed and agree with the sibling lineage fields.
+
+        Exactly the four keys, each unique; ``semantic_id``/``facts_digest``/``profiles_digest`` are sha256 hex,
+        ``graph_id`` is sha256 hex or empty; ``graph_id`` equals the ``graph_traceability`` graph id (empty when that is
+        absent) and ``profiles_digest`` equals the digest of the recorded ``dialect_profiles``.  A manifest without the
+        field is unaffected.
+        """
+        pairs = manifest.semantic_facts
+        violations: list[IntegrityViolation] = []
+        if not pairs:
+            return violations
+
+        def bad(description: str, path: str, expected: str, actual: str) -> None:
+            violations.append(IntegrityViolation(
+                violation_type=ViolationType.SEMANTIC_FACTS_BINDING_MISMATCH, description=description,
+                field_path=path, expected=expected, actual=actual))
+
+        keys = [key for key, _value in pairs]
+        if sorted(keys) != list(self._SEMANTIC_KEYS):
+            bad("semantic_facts must hold exactly one of each required key", "semantic_facts",
+                ",".join(self._SEMANTIC_KEYS), ",".join(sorted(keys)))
+            return violations
+        values = dict(pairs)
+        for key in ("semantic_id", "facts_digest", "profiles_digest"):
+            if not _SHA256_HEX.fullmatch(values[key]):
+                bad(f"semantic_facts[{key}] is not a sha256 hex digest", f"semantic_facts.{key}",
+                    "64-hex digest", values[key])
+        if values["graph_id"] and not _SHA256_HEX.fullmatch(values["graph_id"]):
+            bad("semantic_facts[graph_id] is neither empty nor a sha256 hex digest", "semantic_facts.graph_id",
+                "empty or 64-hex digest", values["graph_id"])
+        lineage = dict(manifest.graph_traceability).get("graph_id", "")
+        if values["graph_id"] != lineage:
+            bad("semantic_facts graph_id differs from the graph_traceability graph_id", "semantic_facts.graph_id",
+                lineage, values["graph_id"])
+        expected_profiles = profiles_digest(manifest.dialect_profiles)
+        if values["profiles_digest"] != expected_profiles:
+            bad("semantic_facts profiles_digest differs from the recorded dialect_profiles",
+                "semantic_facts.profiles_digest", expected_profiles, values["profiles_digest"])
+        return violations
+
+    # ------------------------------------------------------------------
+    # Layer 6: Application IR binding
+    # ------------------------------------------------------------------
+
+    def _validate_application_ir_binding(self, manifest: EvidenceManifest) -> list[IntegrityViolation]:
+        """The recorded Application IR must be well formed and bound to the recorded semantic facts.
+
+        Exactly ``ir_id`` and ``semantic_id`` (sha256 hex), and ``semantic_id`` equals the ``semantic_facts`` pair of the
+        same name: an IR is a projection of *those* facts, and cannot be recorded without them.
+        """
+        pairs = manifest.application_ir
+        violations: list[IntegrityViolation] = []
+        if not pairs:
+            return violations
+
+        def bad(description: str, path: str, expected: str, actual: str) -> None:
+            violations.append(IntegrityViolation(
+                violation_type=ViolationType.APPLICATION_IR_BINDING_MISMATCH, description=description,
+                field_path=path, expected=expected, actual=actual))
+
+        keys = sorted(key for key, _value in pairs)
+        if keys != ["ir_id", "semantic_id"]:
+            bad("application_ir must hold exactly ir_id and semantic_id", "application_ir", "ir_id,semantic_id",
+                ",".join(keys))
+            return violations
+        values = dict(pairs)
+        for key in keys:
+            if not _SHA256_HEX.fullmatch(values[key]):
+                bad(f"application_ir[{key}] is not a sha256 hex digest", f"application_ir.{key}", "64-hex digest",
+                    values[key])
+        facts = dict(manifest.semantic_facts)
+        if not facts:
+            bad("application_ir is recorded without semantic_facts", "application_ir", "semantic_facts recorded", "none")
+        elif values["semantic_id"] != facts.get("semantic_id"):
+            bad("application_ir semantic_id differs from the recorded semantic_facts", "application_ir.semantic_id",
+                str(facts.get("semantic_id")), values["semantic_id"])
+        return violations
+
+    # ------------------------------------------------------------------
+    # Layer 7: capability record binding
+    # ------------------------------------------------------------------
+
+    def _validate_capability_analysis_binding(self, manifest: EvidenceManifest) -> list[IntegrityViolation]:
+        """The recorded capability record must be well formed and bound to the manifest's own source identity.
+
+        Shape and vocabulary are checked by ``capability_record.shape_problems``; the record's ``source_hash`` must equal the
+        manifest's ``source_identity.source_hash`` (the analysis was of *this* source).  The manifest holds no report, IR or
+        plan, so the remaining ids are made tamper-evident by the seal, and re-derivable by ``capability_record.verify_record``.
+        """
+        from engine.modernization.capability_record import shape_problems
+
+        pairs = manifest.capability_analysis
+        if not pairs:
+            return []
+
+        def bad(path: str, description: str, expected: str, actual: str) -> IntegrityViolation:
+            return IntegrityViolation(
+                violation_type=ViolationType.CAPABILITY_ANALYSIS_BINDING_MISMATCH, description=description,
+                field_path=path, expected=expected, actual=actual)
+
+        problems = shape_problems(pairs)
+        if problems:
+            return [bad(path, f"{path} {problem}", "well-formed capability record", dict(pairs).get(path.split(".")[-1], ""))
+                    for path, problem in problems]
+        recorded = dict(pairs)["source_hash"]
+        expected = manifest.source_identity.source_hash.digest
+        if recorded != expected:
+            return [bad("capability_analysis.source_hash", "capability_analysis was recorded for another source",
+                        expected, recorded)]
+        return []
+
+    # ------------------------------------------------------------------
+    # Layer 8: transformation plan record binding
+    # ------------------------------------------------------------------
+
+    def _validate_transformation_plan_binding(self, manifest: EvidenceManifest) -> list[IntegrityViolation]:
+        """The recorded plan record must be well formed, bound to this source, and name the capability record beside it.
+
+        The plan was built from the capability analysis, so when both records are present they must agree on application,
+        capability id, IR id, plan id and source hash; a plan record without a capability record is itself a violation (the
+        plan's analysis is then unattested).
+        """
+        from engine.modernization.plan_record import disagreements_with_capability, shape_problems
+
+        pairs = manifest.transformation_plan
+        if not pairs:
+            return []
+
+        def bad(path: str, description: str, expected: str, actual: str) -> IntegrityViolation:
+            return IntegrityViolation(
+                violation_type=ViolationType.TRANSFORMATION_PLAN_BINDING_MISMATCH, description=description,
+                field_path=path, expected=expected, actual=actual)
+
+        problems = shape_problems(pairs)
+        if problems:
+            return [bad(path, f"{path} {problem}", "well-formed plan record", dict(pairs).get(path.split(".")[-1], ""))
+                    for path, problem in problems]
+        recorded = dict(pairs)["source_hash"]
+        expected = manifest.source_identity.source_hash.digest
+        if recorded != expected:
+            return [bad("transformation_plan.source_hash", "transformation_plan was recorded for another source",
+                        expected, recorded)]
+        if not manifest.capability_analysis:
+            return [bad("transformation_plan", "transformation_plan has no capability_analysis record to bind to",
+                        "capability_analysis", "")]
+        capability = dict(manifest.capability_analysis)
+        return [bad(f"transformation_plan.{key}", f"transformation_plan names another {key} than capability_analysis",
+                    capability.get(key, ""), dict(pairs).get(key, ""))
+                for key in disagreements_with_capability(pairs, manifest.capability_analysis)]
+
+    # ------------------------------------------------------------------
+    # Layer 9: Java generation record binding
+    # ------------------------------------------------------------------
+
+    def _validate_java_generation_binding(self, manifest: EvidenceManifest) -> list[IntegrityViolation]:
+        """The recorded generation record must be well formed, bound to this source and name the plan record beside it.
+
+        Generation was authorised by the plan, so the record is refused without a plan record, and must agree with it on
+        application, IR id, plan digest, plan id and source hash.
+        """
+        from engine.modernization.generation_record import disagreements_with_plan, shape_problems
+
+        pairs = manifest.java_generation
+        if not pairs:
+            return []
+
+        def bad(path: str, description: str, expected: str, actual: str) -> IntegrityViolation:
+            return IntegrityViolation(
+                violation_type=ViolationType.JAVA_GENERATION_BINDING_MISMATCH, description=description,
+                field_path=path, expected=expected, actual=actual)
+
+        problems = shape_problems(pairs)
+        if problems:
+            return [bad(path, f"{path} {problem}", "well-formed generation record", dict(pairs).get(path.split(".")[-1], ""))
+                    for path, problem in problems]
+        recorded = dict(pairs)["source_hash"]
+        expected = manifest.source_identity.source_hash.digest
+        if recorded != expected:
+            return [bad("java_generation.source_hash", "java_generation was recorded for another source", expected, recorded)]
+        if not manifest.transformation_plan:
+            return [bad("java_generation", "java_generation has no transformation_plan record to bind to",
+                        "transformation_plan", "")]
+        plan = dict(manifest.transformation_plan)
+        return [bad(f"java_generation.{key}", f"java_generation names another {key} than transformation_plan",
+                    plan.get(key, ""), dict(pairs).get(key, ""))
+                for key in disagreements_with_plan(pairs, manifest.transformation_plan)]
+
+    # ------------------------------------------------------------------
+    # Layer 10: build artifact record binding
+    # ------------------------------------------------------------------
+
+    def _validate_build_artifact_binding(self, manifest: EvidenceManifest) -> list[IntegrityViolation]:
+        """The recorded build artifact must be well formed and, when generation was recorded, built from exactly that generation."""
+        from engine.candidate.build_record import disagrees_with_generation, shape_problems
+
+        pairs = manifest.build_artifact
+        if not pairs:
+            return []
+
+        def bad(path: str, description: str, expected: str, actual: str) -> IntegrityViolation:
+            return IntegrityViolation(
+                violation_type=ViolationType.BUILD_ARTIFACT_BINDING_MISMATCH, description=description,
+                field_path=path, expected=expected, actual=actual)
+
+        problems = shape_problems(pairs)
+        if problems:
+            return [bad(path, f"{path} {problem}", "well-formed build record", dict(pairs).get(path.split(".")[-1], ""))
+                    for path, problem in problems]
+        if disagrees_with_generation(pairs, manifest.java_generation):
+            return [bad("build_artifact.built_tree_digest", "build_artifact was built from a project other than the recorded generation",
+                        dict(manifest.java_generation).get("output_digest", ""), dict(pairs)["built_tree_digest"])]
+        return []
+
+    # ------------------------------------------------------------------
     # FINDING D: Oracle identity binding
     # ------------------------------------------------------------------
 
@@ -354,20 +644,66 @@ class EvidenceIntegrityValidator:
     # Artifact-execution binding
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _execution_role(runtime_id: str) -> str | None:
+        """The producer role an execution's runtime proves, or ``None``.
+
+        The pipeline labels its two runtimes ``oracle-*`` and ``candidate-*``
+        (``engine.oracle.adapter``, ``engine.candidate.adapter``), and every
+        other binding in this validator and in verdict derivation already reads
+        those prefixes as the role of an execution. An artifact's
+        ``producer_role`` must therefore agree with the runtime that produced
+        it; a runtime that proves neither role leaves the claim unverifiable.
+        """
+        if runtime_id.startswith("oracle"):
+            return "ORACLE"
+        if runtime_id.startswith("candidate"):
+            return "CANDIDATE"
+        return None
+
     def _validate_artifact_execution_binding(self, manifest: EvidenceManifest) -> list[IntegrityViolation]:
-        """Each artifact's execution_id must reference a valid execution."""
+        """Each artifact must be produced by an execution of its own role.
+
+        ``ARTIFACT_CONTRACT_SPEC.md`` §4 binds every artifact to exactly one
+        producing execution via ``producer_role`` + ``execution_id`` and
+        declares cross-role ambiguity schema-invalid. Existence of the
+        execution (below) plus the role labels on each side of a comparison
+        (``_comparison_pairing_violations``) do not imply the two agree: an
+        ORACLE-labelled artifact produced by the candidate execution passes
+        both, and then serves as a comparison's oracle side. Required evidence
+        counts artifacts by execution id while pairing counts them by role, so
+        the disagreement is invisible — a candidate compared against its own
+        bytes certifies equivalence with no oracle output involved.
+        """
         violations: list[IntegrityViolation] = []
-        valid_exec_ids = {e.execution_id.value for e in manifest.execution_evidence}
+        executions = {e.execution_id.value: e for e in manifest.execution_evidence}
 
         for i, art_ev in enumerate(manifest.artifact_evidence):
-            if art_ev.execution_id.value not in valid_exec_ids:
+            producing = executions.get(art_ev.execution_id.value)
+            if producing is None:
                 violations.append(IntegrityViolation(
                     violation_type=ViolationType.ARTIFACT_EXECUTION_MISMATCH,
                     description=f"Artifact [{i}] references execution_id "
                                 f"'{art_ev.execution_id.value}' not in manifest execution evidence",
                     field_path=f"artifact_evidence[{i}].execution_id",
-                    expected=f"one of {valid_exec_ids}",
+                    expected=f"one of {set(executions)}",
                     actual=art_ev.execution_id.value,
+                ))
+                continue
+
+            proven_role = self._execution_role(producing.runtime_id)
+            claimed_role = art_ev.artifact.producer_role
+            if proven_role != claimed_role:
+                violations.append(IntegrityViolation(
+                    violation_type=ViolationType.ARTIFACT_ROLE_MISMATCH,
+                    description=f"Artifact [{i}] ('{art_ev.artifact.artifact_id}') claims "
+                                f"producer_role {claimed_role} but execution "
+                                f"'{art_ev.execution_id.value}' ran runtime "
+                                f"'{producing.runtime_id}'",
+                    field_path=f"artifact_evidence[{i}].execution_id",
+                    expected=f"{claimed_role} execution (runtime proving role {claimed_role})",
+                    actual=f"runtime '{producing.runtime_id}' proves "
+                           f"{proven_role or 'no role'}",
                 ))
 
         return violations

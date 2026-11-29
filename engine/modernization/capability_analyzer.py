@@ -21,8 +21,9 @@ independent evidence channels per program:
                       uncaptured OPEN targets, unmapped IR
                       statement classes
 
-The analyzer is a pure function over the discovered application graph and the
-available infrastructure. It does NOT transform anything.
+The analyzer reads the discovered application graph and the available
+infrastructure, and re-reads copybook files from the source root for the
+copybook checks. It does NOT transform anything.
 """
 
 from __future__ import annotations
@@ -30,7 +31,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from engine.modernization.ir_unsupported import application_findings, apply as apply_ir_unsupported
 from engine.transformation.contracts import ProducerCapability
 from engine.transformation.ir import (
     CallStatement,
@@ -45,6 +48,9 @@ from engine.transformation.ir import (
     normalize_cobol_name,
 )
 from engine.transformation.cobol_parser import CobolParser
+
+if TYPE_CHECKING:
+    from engine.application_ir.model import ApplicationIR
 from engine.transformation.semantic_capability import (
     CONSTRUCT_REGISTRY,
     IR_TYPE_TO_CONSTRUCT,
@@ -129,56 +135,20 @@ class CapabilityReport:
         }
 
 
-_LINKAGE_WALK_ATTRS = (
-    "body", "then_body", "else_body",
-    "at_end_body", "not_at_end_body", "invalid_key_body",
-    "not_invalid_key_body", "size_error_body", "not_size_error_body",
-)
-
 # CALL passing mode -> registry key.  Only the write-losing modes are tracked;
 # BY REFERENCE stays covered by the CALL SUPPORTED verdict.
 
 
 
 def _iter_call_statements(program) -> "list[CallStatement]":
-    """Collect every CallStatement in a program, recursing into known bodies."""
-    found: list[CallStatement] = []
+    """Every CallStatement of a program: the shared statement walk (``control_flow.walk_statements``) filtered to CALLs.
 
-    def _walk(stmt) -> None:
-        if isinstance(stmt, CallStatement):
-            found.append(stmt)
-        for attr in _LINKAGE_WALK_ATTRS:
-            nested = getattr(stmt, attr, None)
-            if nested:
-                for child in nested:
-                    _walk(child)
-        # Evaluate/Perform-style collections
-        for attr in ("cases", "when_branches", "when_others_body"):
-            coll = getattr(stmt, attr, None)
-            if coll:
-                for item in coll:
-                    if isinstance(item, tuple):
-                        for sub in item:
-                            if hasattr(sub, "__class__"):
-                                try:
-                                    _walk(sub)
-                                except (AttributeError, TypeError):
-                                    pass
-                    elif hasattr(item, "statements"):
-                        for sub in item.statements:
-                            _walk(sub)
-                    elif isinstance(item, (list, tuple)):
-                        for sub in item:
-                            if hasattr(sub, "__class__"):
-                                try:
-                                    _walk(sub)
-                                except (AttributeError, TypeError):
-                                    pass
+    This used to be a second walker with its own list of body attributes, which missed the bodies of SEARCH (``WHEN`` and
+    ``AT END``); one walker reaches every statement body of the IR (tests/semantic_facts/test_retirement_p7.py).
+    """
+    from engine.transformation.control_flow import walk_statements
 
-    for paragraph in getattr(program, "paragraphs", ()):
-        for stmt in getattr(paragraph, "statements", ()):
-            _walk(stmt)
-    return found
+    return [s for p in program.paragraphs for s in walk_statements(p.statements) if isinstance(s, CallStatement)]
 
 
 def _iter_data_item_tree(item):
@@ -349,10 +319,13 @@ def _certified_data_construct(key: str, program, data_text: str, source_text: st
             )
         return None
     if key == "OCCURS":
-        if re.search(r"(?<![\w-])(?:DEPENDING|INDEXED|ASCENDING|DESCENDING)(?![\w-])",
-                     data_text, re.IGNORECASE):
-            return None
         tables = [i for i in working if i.occurs]
+        # ``ASCENDING|DESCENDING KEY IS <the table item itself>`` is the SEARCH ALL key; any other key clause stays out
+        own_names = "|".join(re.escape(t.name) for t in tables if t.key_order) or "(?!)"
+        cleaned = re.sub(rf"(?<![\w-])(?:ASCENDING|DESCENDING)\s+KEY\s+(?:IS\s+)?(?:{own_names})(?![\w-])", "",
+                         data_text, flags=re.IGNORECASE)
+        if re.search(r"(?<![\w-])(?:DEPENDING|ASCENDING|DESCENDING)(?![\w-])", cleaned, re.IGNORECASE):
+            return None
         if not tables or clauses != len(tables):
             return None
         if any(t.children or t.usage or t.redefines or t.occurs_depending_on for t in tables):
@@ -386,6 +359,10 @@ def _certified_data_construct(key: str, program, data_text: str, source_text: st
             if token in hidden:
                 return None
             if token in names and (index + 1 >= len(tokens) or tokens[index + 1] != "("):
+                # SEARCH names its table without a subscript (the certified linear form; SEARCH ALL is refused)
+                if index and (tokens[index - 1] == "SEARCH"
+                              or tokens[index - 2:index] == ["SEARCH", "ALL"]):
+                    continue
                 return None
         return (
             "OCCURS tables in this program are fixed-size, one-dimensional "
@@ -483,6 +460,75 @@ def _analyze_call_linkage_arity(
     return findings
 
 
+def _key_position_problem(program, definition) -> str:
+    """Why an INDEXED file whose RECORD KEY is not the first field is outside the certified subset ("" otherwise).
+
+    The runtime stores the record key-first, so a key anywhere in the record works for WRITE / READ / REWRITE / DELETE /
+    START; READ ... INTO moves the stored image and would receive the fields in the wrong order, so it is refused.
+    """
+    from engine.transformation.control_flow import walk_statements
+    from engine.transformation.ir import FileOrganization, ReadStatement
+
+    if definition.organization is not FileOrganization.INDEXED or definition.record_key is None:
+        return ""
+    leaves = [i for i in definition.record_items if not i.is_condition_name and not i.is_group]
+    key = next((i for i in leaves if i.name == definition.record_key.field_name), None)
+    if key is None:
+        return f"RECORD KEY {definition.record_key.field_name} is not a single elementary field of the record"
+    if leaves[0] is key:
+        return ""
+    for paragraph in program.paragraphs:
+        for stmt in walk_statements(paragraph.statements):
+            if isinstance(stmt, ReadStatement) and stmt.file_name == definition.name and stmt.into_field:
+                return "READ ... INTO with a RECORD KEY that is not the first field of the record"
+    return ""
+
+
+def _sequential_access_problem(program, definition) -> str:
+    """Why an INDEXED file declared ACCESS MODE SEQUENTIAL is outside the certified subset ("" when inside it).
+
+    Certified: FILE STATUS declared, no INVALID KEY / NOT INVALID KEY scope and no READ ... KEY IS / PREVIOUS on the
+    file (the sequential-access status rules are observed through FILE STATUS; INVALID KEY forms are not proven).
+    """
+    from engine.transformation.control_flow import walk_statements
+    from engine.transformation.ir import (
+        DeleteStatement,
+        ReadStatement,
+        RewriteStatement,
+        StartStatement,
+        WriteStatement,
+    )
+
+    if not definition.file_status_field:
+        return "no FILE STATUS clause (an unhandled sequential-access error status would end the run in COBOL)"
+    for paragraph in program.paragraphs:
+        for stmt in walk_statements(paragraph.statements):
+            if not isinstance(stmt, (ReadStatement, WriteStatement, RewriteStatement, DeleteStatement, StartStatement)):
+                continue
+            if getattr(stmt, "file_name", None) != definition.name:
+                continue
+            if getattr(stmt, "invalid_key_body", None) or getattr(stmt, "not_invalid_key_body", None):
+                return "an INVALID KEY / NOT INVALID KEY scope is not certified for sequential access"
+            if isinstance(stmt, ReadStatement) and (stmt.key or getattr(stmt, "read_previous", False)):
+                return "READ ... KEY IS / PREVIOUS is not certified for sequential access"
+    return ""
+
+
+def _is_certified_binary_leaf(program, item, source_text: str = "") -> bool:
+    """A COMP / COMP-3 leaf of an FD record certified for binary bytes (``engine.transformation.binary_record``).
+
+    SYNCHRONIZED adds slack bytes the encoder does not produce, so any SYNC clause in the program disqualifies.
+    """
+    from engine.transformation.binary_record import certified_binary_record, leaf_encoding
+
+    if leaf_encoding(item) is None or re.search(r"(?<![\w-])SYNC(?:HRONIZED)?(?![\w-])", source_text, re.IGNORECASE):
+        return False
+    return any(
+        certified_binary_record(fd) and any(leaf is item for leaf in fd.record_items)
+        for fd in getattr(program, "file_definitions", ()) or ()
+    )
+
+
 class CapabilityAnalyzer:
     """Analyzes a discovered COBOL application against available capabilities.
 
@@ -511,8 +557,14 @@ class CapabilityAnalyzer:
         self,
         application: CobolApplication,
         source_root: "str | Path | None" = None,
+        ir: "ApplicationIR | None" = None,
     ) -> CapabilityReport:
         """Analyze a discovered application and produce a capability report.
+
+        ``ir`` is the canonical Application IR of the same source texts (Layer 6): when given, the CALL edges, entry points,
+        COPY references and FILE dependencies every classification below reads are consulted against it
+        (``application_ir.consume.canonicalize``), with discovery's values as the cross-check.  A disagreement keeps discovery's edges and adds an UNSUPPORTED ``IR->DISCOVERY`` finding; an IR that
+        cannot speak for the whole application is not used.  Without ``ir`` behaviour is exactly as before.
 
         ``source_root`` (the ingested source tree) lets the copybook scan be
         transitive over the exact search directories generation uses;
@@ -520,6 +572,20 @@ class CapabilityAnalyzer:
         flat behavior.
         """
         components: list[ComponentCapability] = []
+        if ir is not None:
+            from engine.application_ir.consume import canonicalize
+
+            canonical = canonicalize(application, ir, source_root)
+            application = canonical.application
+            disagreements = list(canonical.divergences)
+            if disagreements:
+                components.append(ComponentCapability(
+                    component_id="IR->DISCOVERY",
+                    component_type="CALL",
+                    level=CapabilityLevel.UNSUPPORTED,
+                    reason="The Application IR and discovery disagree on the " + " and ".join(disagreements)
+                           + "; discovery's values are kept and the application is not treated as fully understood",
+                ))
 
         # Check infrastructure first
         infra_level = self._check_infrastructure()
@@ -528,6 +594,8 @@ class CapabilityAnalyzer:
         program_levels: dict[str, CapabilityLevel] = {}
         for unit in application.programs:
             unit_components = self._analyze_program_unit(unit)
+            if ir is not None:
+                unit_components = apply_ir_unsupported(unit_components, unit, ir)
             components.extend(unit_components)
             for comp in unit_components:
                 if comp.component_type == "PROGRAM":
@@ -535,6 +603,8 @@ class CapabilityAnalyzer:
                     # target spelling differs only in case still finds
                     # its callee's level.
                     program_levels[normalize_cobol_name(comp.component_id)] = comp.level
+
+        components.extend(application_findings(ir, application))
 
         # Analyze copybook references (resolution is recorded at discovery)
         for cb_name in application.copybooks:
@@ -760,6 +830,99 @@ class CapabilityAnalyzer:
         def _walk(stmt) -> None:
             name = type(stmt).__name__
             _note_ir(name, stmt)
+
+            # INSPECT is SUPPORTED only for the certified literal subset on an
+            # elementary DISPLAY PIC X target; otherwise the mapper fails closed.
+            if name == "ExecSqlStatement":
+                from engine.transformation.exec_sql_lowering import unsupported_reasons
+
+                sql_why = unsupported_reasons(stmt, program)
+                if sql_why:
+                    findings.append((
+                        "EXEC SQL",
+                        CapabilityLevel.UNSUPPORTED,
+                        "EXEC SQL outside the certified subset (" + ", ".join(sorted(set(sql_why)))
+                        + "); mapper fails closed",
+                    ))
+
+            if name == "ComputeStatement" or "**" in " ".join(
+                str(getattr(stmt, field, "")) for field in ("condition", "until_condition", "source", "expression")
+            ):
+                from engine.transformation.cobol_to_java_mapping import power_problem as _power_problem
+
+                if name == "ComputeStatement":
+                    power_why = _power_problem(
+                        stmt.expression, program,
+                        bool(getattr(stmt, "size_error_body", ()) or getattr(stmt, "not_size_error_body", ())))
+                else:
+                    power_why = "exponentiation (**) is certified only as a COMPUTE expression"
+                if power_why:
+                    findings.append(("EXPONENTIATION", CapabilityLevel.UNSUPPORTED, power_why + "; mapper fails closed"))
+
+            if name in ("DisplayStatement", "MoveStatement"):
+                from engine.transformation.cobol_to_java_mapping import function_problem as _function_problem
+
+                operands = stmt.parts if name == "DisplayStatement" else (stmt.source,)
+                for operand in operands:
+                    function_why = _function_problem(operand, program) if isinstance(operand, str) else ""
+                    if function_why:
+                        findings.append((
+                            "INTRINSIC FUNCTIONS", CapabilityLevel.UNSUPPORTED, function_why + "; mapper fails closed"))
+
+            if name == "GoToStatement":
+                from engine.transformation.control_flow import goto_plan_reasons
+
+                goto_why = goto_plan_reasons(program.paragraphs, bool(program.linkage_section))
+                if goto_why:
+                    findings.append((
+                        "GO TO", CapabilityLevel.UNSUPPORTED,
+                        "GO TO outside the certified subset (" + ", ".join(goto_why)
+                        + "); mapper fails closed"))
+
+            if name == "SetIndexStatement":
+                from engine.transformation.search_lowering import set_reasons as _set_reasons
+
+                set_why = _set_reasons(stmt, program)
+                if set_why:
+                    findings.append((
+                        "SET INDEX", CapabilityLevel.UNSUPPORTED,
+                        "SET outside the certified index forms (" + ", ".join(sorted(set(set_why)))
+                        + "); mapper fails closed"))
+
+            if name == "SearchStatement":
+                from engine.transformation.search_lowering import search_reasons as _search_reasons
+
+                search_why = _search_reasons(stmt, program)
+                if search_why:
+                    findings.append((
+                        "SEARCH", CapabilityLevel.UNSUPPORTED,
+                        "SEARCH outside the certified subset (" + ", ".join(sorted(set(search_why)))
+                        + "); mapper fails closed"))
+
+            if name == "SortStatement":
+                from engine.transformation.sort_lowering import unsupported_reasons as _sort_reasons
+
+                sort_why = _sort_reasons(stmt, program)
+                if sort_why:
+                    findings.append((
+                        "SORT",
+                        CapabilityLevel.UNSUPPORTED,
+                        "SORT outside the certified subset (" + ", ".join(sorted(set(sort_why)))
+                        + "); mapper fails closed",
+                    ))
+
+            if name == "InspectStatement":
+                from engine.transformation.cobol_to_java_mapping import (
+                    inspect_unsupported_reasons,
+                )
+                why = inspect_unsupported_reasons(stmt, program)
+                if why:
+                    findings.append((
+                        "INSPECT",
+                        CapabilityLevel.UNSUPPORTED,
+                        "INSPECT outside the certified subset (" + ", ".join(sorted(set(why)))
+                        + "); mapper fails closed",
+                    ))
 
             # A COMPUTE whose arithmetic expression cannot be lowered safely
             # must not be reported as SUPPORTED: the mapper now fails closed
@@ -1014,13 +1177,15 @@ class CapabilityAnalyzer:
             entry = CONSTRUCT_REGISTRY[key]
             ir_flag_keys.add(key)
             findings.append((key, entry.level, entry.evidence))
+        from engine.transformation.alternate_key import alternate_key_problem
+
         for fd in program.file_definitions:
-            if fd.alternate_keys:
+            alt_problem = alternate_key_problem(program, fd)
+            if alt_problem:
                 findings.append((
                     "RECORD KEY",
                     CapabilityLevel.UNSUPPORTED,
-                    f"ALTERNATE RECORD KEY on file {fd.name} is parsed but "
-                    "has no alternate-index lowering",
+                    f"ALTERNATE RECORD KEY on file {fd.name} is outside the certified subset: {alt_problem}",
                 ))
 
         # Implicit paragraph fall-through is reproduced on every generation
@@ -1081,7 +1246,9 @@ class CapabilityAnalyzer:
                 continue
             if _is_unreferenced_standalone_item(
                 program, item, unit.source_text or ""
-            ) or _is_value_only_item(program, item, unit.source_text or ""):
+            ) or _is_value_only_item(program, item, unit.source_text or "") or _is_certified_binary_leaf(
+                program, item, unit.source_text or ""
+            ):
                 continue
             usage_key = USAGE_TO_CONSTRUCT.get(item.usage, "USAGE")
             usage_items.setdefault(usage_key, []).append(f"{item.name} ({item.usage})")
@@ -1281,9 +1448,10 @@ class CapabilityAnalyzer:
         definition = file_defs.get(fd.file_name)
 
         if definition is None:
+            note = f" ({fd.ownership_note})" if fd.ownership_note else ""
             return (
                 CapabilityLevel.UNSUPPORTED,
-                f"File dependency {fd.file_name} has no FILE definition",
+                f"File dependency {fd.file_name} has no FILE definition{note}",
             )
 
         if definition.organization not in (
@@ -1297,24 +1465,71 @@ class CapabilityAnalyzer:
                 "outside the certified file boundary",
             )
 
-        if definition.alternate_keys:
+        from engine.transformation.alternate_key import alternate_key_problem
+
+        alt_problem = alternate_key_problem(program, definition)
+        if alt_problem:
             return (
                 CapabilityLevel.UNSUPPORTED,
-                f"ALTERNATE RECORD KEY on {fd.file_name} has no alternate-"
-                "index lowering",
+                f"ALTERNATE RECORD KEY on {fd.file_name} is outside the certified subset: {alt_problem}",
             )
 
         # Certified subset: INDEXED/RELATIVE with primary key at offset 0,
         # ACCESS MODE DYNAMIC, no ALTERNATE RECORD KEY.
         # Behavioral equivalence (stdout, FILE STATUS, exit code) is PROVEN.
         if definition.organization is not FileOrganization.SEQUENTIAL:
-            if definition.access_mode != FileAccessMode.DYNAMIC:
+            key_problem = _key_position_problem(program, definition)
+            if key_problem:
+                return (
+                    CapabilityLevel.UNSUPPORTED,
+                    f"{definition.organization.value} file {fd.file_name} is outside the certified subset: "
+                    f"{key_problem}",
+                )
+            if (
+                definition.organization is FileOrganization.INDEXED
+                and definition.access_mode is FileAccessMode.SEQUENTIAL
+            ):
+                problem = _sequential_access_problem(program, definition)
+                if problem:
+                    return (
+                        CapabilityLevel.UNSUPPORTED,
+                        f"indexed file {fd.file_name} with ACCESS MODE SEQUENTIAL is outside the certified subset: "
+                        f"{problem}",
+                    )
+                return (
+                    CapabilityLevel.SUPPORTED,
+                    f"indexed file {fd.operation} for {fd.file_name} (ACCESS MODE SEQUENTIAL) is lowered to the "
+                    "CobolFileIo *Seq entry points: a plain READ is READ NEXT, WRITE needs OUTPUT/EXTEND with "
+                    "ascending keys (21), REWRITE/DELETE act on the record last READ (43), a failed START leaves "
+                    "no next record (46); every FILE STATUS equals GnuCOBOL 3.1.2 "
+                    "(tests/integration/test_keyed_sequential_oracle.py). The on-disk index is an emulation, "
+                    "not VSAM.",
+                )
+            if definition.access_mode not in (FileAccessMode.DYNAMIC, FileAccessMode.RANDOM):
                 return (
                     CapabilityLevel.UNSUPPORTED,
                     f"{definition.organization.value} file {fd.file_name} with "
                     f"ACCESS MODE {definition.access_mode.value} is outside the "
-                    "certified subset (certified: ACCESS MODE DYNAMIC only)",
+                    "certified subset (certified: ACCESS MODE DYNAMIC and RANDOM; "
+                    "SEQUENTIAL changes what a plain READ means and the WRITE-order "
+                    "and REWRITE/DELETE status rules)",
                 )
+            if definition.access_mode == FileAccessMode.RANDOM:
+                from engine.transformation.control_flow import walk_statements
+                from engine.transformation.ir import ReadStatement, StartStatement
+
+                for paragraph in program.paragraphs:
+                    for stmt in walk_statements(paragraph.statements):
+                        sequential_use = isinstance(stmt, StartStatement) or (
+                            isinstance(stmt, ReadStatement) and stmt.read_next
+                        )
+                        if sequential_use and stmt.file_name == fd.file_name:
+                            return (
+                                CapabilityLevel.UNSUPPORTED,
+                                f"{definition.organization.value} file {fd.file_name} is "
+                                "ACCESS MODE RANDOM but the program uses START or READ NEXT, "
+                                "which RANDOM access does not allow",
+                            )
             return (
                 CapabilityLevel.SUPPORTED,
                 f"{definition.organization.value} file {fd.operation} for "
@@ -1459,7 +1674,18 @@ class CapabilityAnalyzer:
             if source_root is not None
             else (top_path.parent,)
         )
-        files, nested_diagnostics = collect_copybook_texts(top_path, search_dirs)
+        # Per-program library orders can resolve one name to different files
+        # (one per program): every distinct file generation merges is scanned,
+        # so a construct in any program's copybook reaches the verdict.
+        files_list: list = []
+        nested_diagnostics: list = []
+        for distinct_path in dict.fromkeys(resolved_paths):
+            found_files, found_diagnostics = collect_copybook_texts(
+                Path(distinct_path), search_dirs
+            )
+            files_list.extend(found_files)
+            nested_diagnostics.extend(found_diagnostics)
+        files = tuple(files_list)
         nested_errors = [
             d.message for d in nested_diagnostics if d.level == "ERROR"
         ]
@@ -1569,9 +1795,8 @@ class CapabilityAnalyzer:
         edge: DependencyEdge,
         program_levels: dict[str, CapabilityLevel],
     ) -> ComponentCapability:
-        metadata = edge.metadata or ""
-        is_resolved = "resolution=RESOLVED" in metadata
-        is_dynamic = "call_type=DYNAMIC" in metadata
+        is_resolved = edge.resolution == "RESOLVED"
+        is_dynamic = edge.call_type == "DYNAMIC"
         # Names join case-insensitively — a case-variant self CALL
         # must stay classified as recursive, not "resolved".
         is_self_call = (
@@ -1628,8 +1853,9 @@ class CapabilityAnalyzer:
     def _derive_overall_level(self, components: list[ComponentCapability]) -> CapabilityLevel:
         """Derive overall application capability level.
 
-        Most severe component wins; UNKNOWN outranks everything because an
-        undetermined construct must never be presented as safe.
+        Most severe component wins (see ``_LEVEL_RANK``: UNSUPPORTED outranks
+        UNKNOWN, which outranks PARTIAL), because an undetermined construct
+        must never be presented as safe.
         """
         if not components:
             return CapabilityLevel.SUPPORTED

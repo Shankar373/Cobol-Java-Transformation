@@ -27,7 +27,9 @@ from engine.transformation.semantic_capability import (
 REPO = Path(__file__).resolve().parents[1]
 EVIDENCE = REPO / "docs" / "reports" / "evidence" / "phase3"
 RUNTIMES = ("spring_boot", "plain_java", "quarkus", "micronaut")
-_ORACLE_MARKERS = ("gnucobol-ocesql", "run_gnucobol", "DockerOracleAdapter")
+# ``ocesql-pg`` is the GnuCOBOL 3.1.2 image extended with OCESQL and PostgreSQL (embedded SQL).
+# ``run_batch`` is tests/batch_oracle.py: it compiles every program with cobc in the gnucobol-ocesql image
+_ORACLE_MARKERS = ("gnucobol-ocesql", "run_gnucobol", "DockerOracleAdapter", "ocesql-pg", "run_batch")
 
 # construct -> proofs: ("test", path) | ("app", fixture, source regex)
 PROOFS: dict[str, list[tuple]] = {
@@ -35,6 +37,22 @@ PROOFS: dict[str, list[tuple]] = {
                  ("app", "workload-level88", r"^\s+88\s")],
     "SET CONDITION TO TRUE": [("test", "tests/integration/test_structural_oracle_proof.py")],
     "ACCEPT": [("test", "tests/integration/test_accept_oracle_proof.py")],
+    "INSPECT": [("test", "tests/integration/test_inspect_oracle.py")],
+    "SORT": [("test", "tests/integration/test_sort_oracle.py")],
+    "MERGE": [("test", "tests/integration/test_sort_oracle.py")],
+    "SEARCH": [("test", "tests/integration/test_search_oracle.py")],
+    "GO TO": [("test", "tests/integration/test_goto_oracle.py")],
+    "EXIT PERFORM": [("test", "tests/integration/test_small_statements_oracle.py")],
+    "REFERENCE MODIFICATION": [("test", "tests/integration/test_refmod_oracle.py")],
+    "PERFORM VARYING AFTER": [("test", "tests/integration/test_varying_oracle.py")],
+    "EXPONENTIATION": [("test", "tests/integration/test_power_oracle.py")],
+    "INTRINSIC FUNCTIONS": [("test", "tests/integration/test_intrinsic_oracle.py")],
+    "QUALIFIED NAMES": [("test", "tests/integration/test_qualified_oracle.py")],
+    "EVALUATE ALSO": [("test", "tests/integration/test_evaluate_oracle.py")],
+    "NEXT SENTENCE": [("test", "tests/integration/test_next_sentence_oracle.py")],
+    "CORRESPONDING": [("test", "tests/integration/test_corresponding_oracle.py")],
+    "SET INDEX": [("test", "tests/integration/test_search_oracle.py")],
+    "EXEC SQL": [("test", "tests/integration/test_sql_jdbc_oracle.py")],
     "ACCESS DYNAMIC": [("test", "tests/integration/test_indexed_relative_oracle_proof.py"),
                        ("app", "workload-indexed", r"ACCESS\s+(MODE\s+)?(IS\s+)?DYNAMIC")],
     "ORGANIZATION INDEXED": [("test", "tests/integration/test_indexed_relative_oracle_proof.py"),
@@ -143,11 +161,11 @@ def test_supported_construct_is_proven_against_gnucobol(construct):
 
 
 def test_certified_corpus_is_the_accepted_one():
-    # 44 of 54 on each of the four runtimes, all re-checked AGREE.
+    # 45 of 55 on each of the four runtimes, all re-checked AGREE.
     certified = _certified_apps()
-    assert len(certified) == 44
+    assert len(certified) == 45
     for runtime in RUNTIMES:
-        assert len(_jsonl(f"runtime_corpus_{runtime}.jsonl")) == 54
+        assert len(_jsonl(f"runtime_corpus_{runtime}.jsonl")) == 55
 
 
 def test_partial_claims_found_false_are_not_supported():
@@ -230,7 +248,9 @@ def test_ci_image_builds_retry_transient_registry_errors():
         text = workflow.read_text(encoding="utf-8")
         assert "docker build" not in text, workflow.name
     script = (REPO / "scripts" / "ci" / "build-image.sh").read_text(encoding="utf-8")
-    assert "for attempt in 1 2 3" in script and "set -euo pipefail" in script
+    assert 'attempts=5' in script and 'seq 1 "$attempts"' in script and "set -euo pipefail" in script
+    # a DNS outage inside the build network is retried on the host network, reported, and still fails the job
+    assert "--network host" in script and "dns_report" in script and "exit 1" in script
 
 
 def test_workflow_pipelines_into_tee_keep_the_command_status():

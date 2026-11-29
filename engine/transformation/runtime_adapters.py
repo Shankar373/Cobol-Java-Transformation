@@ -16,17 +16,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
+from engine.transformation.runtime_registry import RUNTIME_KEYS, RUNTIME_TARGETS
+
 # Example configuration: the five keys and their supported value
 # sets.  Deliberately narrow: a future build tool, packaging,
 # execution mode, or Java version must be added here explicitly,
 # never accepted silently.
-SUPPORTED_TARGET_RUNTIMES: tuple[str, ...] = (
-    "spring_boot",
-    "plain_java",
-    "jakarta_ee",
-    "quarkus",
-    "micronaut",
-)
+SUPPORTED_TARGET_RUNTIMES: tuple[str, ...] = RUNTIME_KEYS  # runtime_registry.py
 SUPPORTED_JAVA_VERSIONS: tuple[str, ...] = ("17", "21")
 SUPPORTED_BUILD_TOOLS: tuple[str, ...] = ("maven",)
 SUPPORTED_PACKAGINGS: tuple[str, ...] = ("jar",)
@@ -34,11 +30,7 @@ SUPPORTED_EXECUTION_MODES: tuple[str, ...] = ("batch",)
 
 # Transformation-plan vocabulary for assembly output types.
 PLAN_OUTPUT_TYPE_BY_TARGET: dict[str, str] = {
-    "spring_boot": "SPRING_BOOT",
-    "plain_java": "NATIVE_JAVA",
-    "jakarta_ee": "JAKARTA_EE",
-    "quarkus": "QUARKUS",
-    "micronaut": "MICRONAUT",
+    t.key: t.plan_output_type for t in RUNTIME_TARGETS
 }
 VALID_PLAN_OUTPUT_TYPES: tuple[str, ...] = tuple(
     PLAN_OUTPUT_TYPE_BY_TARGET.values()
@@ -210,7 +202,7 @@ class SpringBootRuntimeAdapter(RuntimeAdapter):
             if target != resolved_root and resolved_root not in target.parents:
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(gen_file.source_code, encoding="utf-8")
+            target.write_text(gen_file.source_code, encoding="utf-8", newline="\n")
 
         entry = spring_app.entry_point
         entry_fqn = (
@@ -286,7 +278,7 @@ class PlainJavaRuntimeAdapter(RuntimeAdapter):
             if target != resolved_root and resolved_root not in target.parents:
                 return
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            target.write_text(content, encoding="utf-8", newline="\n")
 
         for gen_file in program_files:
             _write(("src", "main", "java", gen_file.filename), gen_file.source_code)
@@ -511,7 +503,7 @@ class _FrameworkCommandAdapter(PlainJavaRuntimeAdapter):
         for rel, content in self._framework_files(outcome.entrypoint).items():
             target = root / rel
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            target.write_text(content, encoding="utf-8", newline="\n")
         return AssemblyOutcome(project_dir=root, entrypoint=self.entry_class_name)
 
     def _framework_files(self, program_class: str) -> dict[str, str]:

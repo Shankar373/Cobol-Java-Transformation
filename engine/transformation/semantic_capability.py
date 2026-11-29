@@ -32,6 +32,12 @@ from engine.transformation.ir import (
     DisplayStatement,
     DivideStatement,
     AcceptStatement,
+    ExecSqlStatement,
+    InspectStatement,
+    SortStatement,
+    SetIndexStatement,
+    SearchStatement,
+    ExitPerformStatement,
     ExitProgramStatement,
     GobackStatement,
     InitializeStatement,
@@ -210,7 +216,16 @@ CONSTRUCT_REGISTRY: dict[str, ConstructCapability] = {
         "(see tests/integration/test_call_passing_mode_oracle_proof.py)",
         source_only=CapabilityLevel.UNSUPPORTED,
     ),
-    "GO TO": _unsupported("GO TO has no semantic Java control-flow mapping"),
+    "GO TO": _supported(
+        "GO TO paragraph-name in a program without LINKAGE or EXIT PROGRAM: paragraphs run through the CobolFlow "
+        "scheduler (fall-through, GO TO re-dispatch, STOP RUN / GOBACK end the run unit); GO TO inside a plain "
+        "PERFORM first THRU last range must land inside that range. Output equals GnuCOBOL 3.1.2 "
+        "(tests/integration/test_goto_oracle.py). GO TO a b c DEPENDING ON n (n an integer item; an out-of-range value falls "
+        "through) is lowered to an IF chain of plain GO TOs. Altered GO TO, a subscripted or qualified selector, a jump "
+        "out of a PERFORM range, "
+        "a paragraph with a GO TO under a simple/TIMES/UNTIL/VARYING PERFORM and called programs fail closed.",
+        source_only=CapabilityLevel.UNSUPPORTED,
+    ),
     "PERFORM TIMES": _supported(
         "PERFORM ... TIMES/VARYING parses into PerformStatement and is mapped "
         "to bounded Java loop semantics",
@@ -227,7 +242,18 @@ CONSTRUCT_REGISTRY: dict[str, ConstructCapability] = {
         source_only=CapabilityLevel.UNSUPPORTED,
     ),
     "EXEC CICS": _unsupported("EXEC CICS is outside the certified deterministic Java lane"),
-    "EXEC SQL": _unsupported("EXEC SQL requires the separate DB2/SQL semantic lane"),
+    "EXEC SQL": _supported(
+        "EXEC SQL on a PostgreSQL target through JDBC: CONNECT :user IDENTIFIED BY :password "
+        "USING :database, DISCONNECT, singleton SELECT ... INTO, INSERT/UPDATE/DELETE, "
+        "COMMIT/ROLLBACK and DECLARE/OPEN/FETCH/CLOSE cursors, with elementary DISPLAY host "
+        "variables (PIC X, PIC 9, PIC S9(i)V9(s)) and SQLCODE/SQLSTATE; SQLCODE 0/100, row "
+        "effects and database state equal the OCESQL v1.4 + PostgreSQL 14 reference "
+        "(tests/integration/test_sql_jdbc_oracle.py). Not DB2: no DB2 subsystem is available, "
+        "the reference reports its own error SQLCODEs and zero-row UPDATE/DELETE is SQLCODE 0. "
+        "Indicators, WHENEVER, dynamic SQL, CALL, WITH HOLD, untranslatable DB2 syntax and "
+        "other host variables fail closed with an unresolvable symbol.",
+        source_only=CapabilityLevel.UNSUPPORTED,
+    ),
     # IMS and IBM MQ support was added detection-first: no IR, no mapper, no
     # runtime integration, so absence of IR proves the mapper can never see
     # them.  The evidence text names the subsystem so capability verdicts say
@@ -241,10 +267,40 @@ CONSTRUCT_REGISTRY: dict[str, ConstructCapability] = {
     "EXEC MQI": _unsupported(
         "EXEC MQI (IBM MQ) has no deterministic Java lane: no IR, no mapper "
         "and no MQ runtime; the block is classified UNSUPPORTED by "
-        "detection, never transformed"
+        "detection, never transformed. Note: EXEC MQI is not IBM-documented "
+        "syntax - real MQ programs use CALL 'MQxxx' (see CALL MQI)"
     ),
-    "SORT": _unsupported("SORT is not implemented in the deterministic mapper"),
-    "MERGE": _unsupported("MERGE is not implemented in the deterministic mapper"),
+    # The real IBM call forms (roadmap unit 2). Detection looks at the CALL
+    # target literal, which the literal-stripping scan cannot see; see
+    # engine/transformation/subsystem_calls.py.
+    "CALL DLI": _unsupported(
+        "CALL 'CBLTDLI'/'AIBTDLI'/'CEETDLI'/'PLITDLI' (IMS DL/I) has no "
+        "deterministic Java lane: no IR, no mapper and no IMS runtime; the "
+        "call is classified UNSUPPORTED by detection, never transformed"
+    ),
+    "CALL MQI": _unsupported(
+        "CALL 'MQCONN'/'MQOPEN'/'MQGET'/'MQPUT'... (IBM MQ) has no "
+        "deterministic Java lane: no IR, no mapper and no MQ runtime; the "
+        "call is classified UNSUPPORTED by detection, never transformed"
+    ),
+    "SORT": _supported(
+        "SORT or MERGE sd ON ASCENDING|DESCENDING KEY k... [WITH DUPLICATES IN ORDER] USING f... GIVING g "
+        "between LINE SEQUENTIAL files of one fixed record length (several USING files are concatenated in order, "
+        "MERGE needs two or more), keys elementary alphanumeric or unsigned numeric "
+        "DISPLAY items of the SD record, lowered to CobolSort.run (stable sort, ASCII order, a missing USING "
+        "file is an empty input). Output equals GnuCOBOL 3.1.2 (tests/integration/test_sort_oracle.py). "
+        "INPUT/OUTPUT PROCEDURE, several USING/GIVING files, COLLATING SEQUENCE, record-sequential files, "
+        "signed or binary keys fail closed with an unresolvable method name.",
+        source_only=CapabilityLevel.UNSUPPORTED,
+    ),
+    "MERGE": _supported(
+        "MERGE sd ON ASCENDING|DESCENDING KEY k... USING f1 f2... GIVING g, the same certified subset as SORT "
+        "(file_to_file): the USING files are concatenated in the order written and sorted stably, which is what "
+        "GnuCOBOL 3.1.2 does even for inputs that are not in key order (tests/integration/test_sort_oracle.py). "
+        "Procedures, several GIVING files, COLLATING SEQUENCE, record-sequential files and signed or binary keys "
+        "fail closed.",
+        source_only=CapabilityLevel.UNSUPPORTED,
+    ),
     "ACCEPT": _supported(
         "ACCEPT <field> [FROM CONSOLE|STDIN|SYSIN] consumes one whole "
         "standard-input line per statement through a shared reader: "
@@ -266,8 +322,113 @@ CONSTRUCT_REGISTRY: dict[str, ConstructCapability] = {
         "alphanumeric, zero for numeric)",
         source_only=CapabilityLevel.UNSUPPORTED,
     ),
-    "INSPECT": _unsupported("INSPECT is not implemented in the deterministic mapper"),
-    "SEARCH": _unsupported("SEARCH is not implemented in the deterministic mapper"),
+    "INSPECT": _supported(
+        "INSPECT <alphanumeric field> TALLYING <counter> FOR CHARACTERS | ALL lit | "
+        "LEADING lit, REPLACING CHARACTERS | ALL | LEADING | FIRST lit BY lit, and "
+        "CONVERTING lit TO lit, each with optional BEFORE/AFTER INITIAL lit, on an "
+        "elementary DISPLAY PIC X target (counter: unsigned integer DISPLAY, at most 9 "
+        "digits). Literal operands only; phrases apply in source order with marked "
+        "positions, as the oracle does (tests/integration/test_inspect_oracle.py). "
+        "Data-name operands, TRAILING, hex/ALL/HIGH-VALUE/QUOTE operands, a combined "
+        "TALLYING ... REPLACING, several counters, group/table/numeric targets fail closed "
+        "with an unresolvable symbol.",
+        source_only=CapabilityLevel.UNSUPPORTED,
+    ),
+    "SEARCH": _supported(
+        "Linear SEARCH table [VARYING item] [AT END ...] WHEN cond ... [END-SEARCH] over a one-dimensional "
+        "DISPLAY elementary OCCURS table with INDEXED BY: starts at the first index as it stands, tests the WHEN "
+        "conditions in order, leaves the index on the match or at n + 1 with AT END, goes straight to AT END when "
+        "the index is already past n, and VARYING an integer item assigns it the index value after each advance. "
+        "SEARCH ALL table [AT END ...] WHEN table(idx) = literal|item on a table declared ASCENDING|DESCENDING KEY IS "
+        "itself is a binary search (mid = (lo + hi) / 2 over 1..n; the index is left on the match, or on the last "
+        "element probed with AT END, also for a table out of key order). Output equals GnuCOBOL 3.1.2 "
+        "(tests/integration/test_search_oracle.py). VARYING an index, VARYING with SEARCH ALL, other SEARCH ALL "
+        "conditions (several WHENs, AND, ranges), group or non-DISPLAY tables, an index below 1 and a statement "
+        "with no WHEN fail closed.",
+        source_only=CapabilityLevel.UNSUPPORTED,
+    ),
+    "EXPONENTIATION": _supported(
+        "COMPUTE with ** over integer and decimal operands: right-associative, tighter than * and /, looser than a unary "
+        "sign (-2 ** 2 is 4, 2 ** 3 ** 2 is 512), evaluated exactly in BigDecimal (pow) for a non-negative integer "
+        "exponent (digit literal, unsigned integer item, + * ** of those) and then truncated, ROUNDED or size-checked by the "
+        "receiver like any COMPUTE; equal to GnuCOBOL 3.1.2 (tests/integration/test_power_oracle.py). Negative exponents "
+        "are refused because GnuCOBOL 3.1.2 returns unstable values for them (2 ** -1 gave 0.5 in one program and 4.00 in "
+        "another), fractional exponents because it uses floating-point pow; ** outside an arithmetic receiver (a "
+        "condition, MOVE) fails closed.",
+        source_only=CapabilityLevel.UNSUPPORTED,
+    ),
+    "INTRINSIC FUNCTIONS": _supported(
+        "FUNCTION UPPER-CASE / LOWER-CASE / REVERSE / TRIM [LEADING | TRAILING] / LENGTH over a quoted literal, a plain "
+        "alphanumeric DISPLAY item or a reference modification, as a DISPLAY operand or a MOVE sender (into an "
+        "alphanumeric receiver; LENGTH also into a numeric one); equal to GnuCOBOL 3.1.2 "
+        "(tests/integration/test_intrinsic_oracle.py): TRIM of all spaces is empty, LENGTH of a plain item or literal "
+        "displays unpadded and of a reference modification as nine digits. Every other function, argument or context "
+        "(IF, COMPUTE, EVALUATE, numeric arguments, group items) fails closed.",
+        source_only=CapabilityLevel.UNSUPPORTED,
+    ),
+    "QUALIFIED NAMES": _supported(
+        "A data name declared under several groups (working storage, linkage, file records) with references qualified "
+        "by OF / IN (A OF G, A IN S OF G, partial chains): each declaration gets a unique deterministic name "
+        "(A-OF-S-OF-G) and each qualified reference is resolved against the declared ancestor chains; equal to GnuCOBOL "
+        "3.1.2 (tests/integration/test_qualified_oracle.py). An unqualified reference to a duplicated name, a "
+        "qualification that matches no item or several, and a duplicated name in a REDEFINES / DEPENDING ON clause "
+        "fail closed.",
+        source_only=CapabilityLevel.UNSUPPORTED,
+    ),
+    "EVALUATE ALSO": _supported(
+        "EVALUATE a ALSO b [ALSO c] with WHEN x ALSO y [ALSO z] (a value, a THRU range or ANY per subject; TRUE as a "
+        "subject with a condition as its object), stacked WHEN clauses sharing one statement list, and WHEN OTHER; "
+        "equal to GnuCOBOL 3.1.2 (tests/integration/test_evaluate_oracle.py). A WHEN with a different number of "
+        "objects than subjects, EVALUATE FALSE and a NOT object fail closed.",
+        source_only=CapabilityLevel.UNSUPPORTED,
+    ),
+    "CORRESPONDING": _supported(
+        "MOVE / ADD / SUBTRACT CORRESPONDING a TO|FROM b between two group items on one line: expanded before parsing "
+        "(qualified_names.py) into one plain statement per pair of same-named elementary items with the same "
+        "qualification below the two groups, in source order; items with OCCURS or REDEFINES, a group paired with an "
+        "elementary item, ROUNDED / SIZE ERROR, a wrapped or nested statement and a group-name that is ambiguous fail "
+        "closed; ADD / SUBTRACT use the numeric pairs only. Equal to GnuCOBOL 3.1.2 "
+        "(tests/integration/test_corresponding_oracle.py).",
+        source_only=CapabilityLevel.UNSUPPORTED,
+    ),
+    "PERFORM VARYING AFTER": _supported(
+        "PERFORM VARYING a FROM x BY y UNTIL c AFTER b FROM ... AFTER d FROM ... (up to any depth of integer PIC 9(1..9) "
+        "control items, inline or PERFORM paragraph), TEST BEFORE and WITH TEST AFTER, also for a single VARYING item. "
+        "Initialisation pinned against GnuCOBOL 3.1.2 (tests/integration/test_varying_oracle.py): the first two items are "
+        "initialised at the start, every deeper item at the start of each iteration of the level above (also when the next "
+        "level then runs zero times), a level's step initialises only the next item, so items leave the loop with their "
+        "FROM values and a dependent start value is fresh in every iteration; TEST AFTER runs the body, tests, then steps. "
+        "PERFORM p1 THRU p2 VARYING, decimal or subscripted control items and EXIT PERFORM inside an AFTER chain fail "
+        "closed.",
+        source_only=CapabilityLevel.UNSUPPORTED,
+    ),
+    "REFERENCE MODIFICATION": _supported(
+        "name(start:length) and name(start:) on a plain elementary alphanumeric item, or on the digits of an unsigned "
+        "integer DISPLAY item, with start / length an integer literal, an unsigned integer item or item +/- literal: "
+        "a MOVE sender (padded or truncated like any alphanumeric value), a MOVE receiver (only those characters change; "
+        "literal, item, reference, SPACES, ZEROS or ALL literal as sender), a DISPLAY operand and an operand of an "
+        "alphanumeric relation in IF / WHEN / UNTIL (the shorter operand is padded with spaces). Output equals GnuCOBOL "
+        "3.1.2 (tests/integration/test_refmod_oracle.py). A reference outside the item has no defined COBOL meaning "
+        "(GnuCOBOL reads the adjacent storage) and the generated Java throws IllegalStateException; ADD, COMPUTE, "
+        "STRING, INSPECT and every other statement, numeric or signed or decimal receivers and bases, subscripted bases "
+        "and other start / length expressions fail closed.",
+        source_only=CapabilityLevel.UNSUPPORTED,
+    ),
+    "EXIT PERFORM": _supported(
+        "EXIT PERFORM directly inside an inline PERFORM (UNTIL, TIMES, VARYING or a plain inline body) leaves that "
+        "loop (Java break), also from nested IF / EVALUATE; DISPLAY ... WITH NO ADVANCING and CONTINUE (as a "
+        "statement or inside IF / EVALUATE arms) behave as in GnuCOBOL 3.1.2 "
+        "(tests/integration/test_small_statements_oracle.py). EXIT PERFORM outside an inline PERFORM or inside a "
+        "SEARCH, and EXIT PERFORM CYCLE, fail closed.",
+        source_only=CapabilityLevel.UNSUPPORTED,
+    ),
+    "SET INDEX": _supported(
+        "SET idx... TO integer | idx | integer-item, SET idx UP BY / DOWN BY integer | integer-item, and SET "
+        "integer-item TO idx on OCCURS ... INDEXED BY indexes (occurrence numbers kept as int, Java declared "
+        "per index); equal to GnuCOBOL 3.1.2 (tests/integration/test_search_oracle.py). Expressions and the other "
+        "SET forms stay refused.",
+        source_only=CapabilityLevel.UNSUPPORTED,
+    ),
     "SET": _unsupported("SET semantics are not implemented in the deterministic mapper"),
     # ``SET <condition-name> TO TRUE`` is a separate, certified statement class:
     # the parser lowers it to SetConditionStatement and the mapper assigns the
@@ -283,7 +444,12 @@ CONSTRUCT_REGISTRY: dict[str, ConstructCapability] = {
         source_only=CapabilityLevel.UNSUPPORTED,
     ),
     "ALTER": _unsupported("ALTER is outside the certified deterministic subset"),
-    "NEXT SENTENCE": _unsupported("NEXT SENTENCE is not represented by the procedure IR"),
+    "NEXT SENTENCE": _supported(
+        "NEXT SENTENCE as the last statement of a branch of a single IF ... ELSE sentence (or alone) with no scope "
+        "terminator in the sentence is rewritten to CONTINUE before parsing (next_sentence.py); nested IF, EVALUATE, "
+        "SEARCH, PERFORM, file phrases, an END-IF in the sentence and statements after it in its branch fail closed "
+        "(tests/integration/test_next_sentence_oracle.py)",
+    ),
     "GOBACK": _supported(
         "GOBACK terminates the generated program and returns to the caller, "
         "lowered to a Java return from the current method",
@@ -344,18 +510,23 @@ CONSTRUCT_REGISTRY: dict[str, ConstructCapability] = {
         "ACCESS MODE IS DYNAMIC parses to FileAccessMode.DYNAMIC and is "
         "lowered for the certified indexed/relative fixtures (keyed and "
         "sequential access in one run unit, byte-identical to GnuCOBOL 3.1.2). "
-        "ACCESS MODE RANDOM has no registry key and no dedicated oracle proof. "
+        "ACCESS MODE RANDOM is certified by the analyzer gate (no registry key) "
+        "and oracle-proven in tests/integration/test_keyed_random_oracle.py; "
+        "SEQUENTIAL stays refused. "
         "Behavioral equivalence is PROVEN for the certified subset.",
         source_only=CapabilityLevel.UNSUPPORTED,
     ),
     "RECORD KEY": _supported(
         "RECORD KEY IS parses to FileDefinition.record_key and supplies the "
         "key length for keyed OPEN/WRITE/READ/REWRITE/DELETE/START. Certified "
-        "subset: a primary key beginning at offset 0 in the record area "
-        "(byte-identical to GnuCOBOL 3.1.2 in both shipped fixtures). "
-        "ALTERNATE RECORD KEY is parsed but never lowered to an alternate "
-        "index and is reported UNSUPPORTED per instance. Behavioral "
-        "equivalence is PROVEN for the certified subset.",
+        "subset: a primary key at any position in the record area (roadmap "
+        "unit 29) and an ALTERNATE RECORD KEY for random access (unit 30), "
+        "byte-identical to GnuCOBOL 3.1.2 in seeded fuzz. START / READ "
+        "NEXT along an alternate key is certified for one proven shape "
+        "only (ACCESS DYNAMIC, two alternate keys - one WITH DUPLICATES, "
+        "one unique -, PIC X(2) fields, FILE STATUS only; 450 swept programs "
+        "equal to GnuCOBOL) and refused by name outside it. "
+        "Behavioral equivalence is PROVEN for the certified subset only.",
         source_only=CapabilityLevel.UNSUPPORTED,
     ),
     "ROUNDED": _supported(
@@ -409,8 +580,10 @@ CONSTRUCT_REGISTRY: dict[str, ConstructCapability] = {
     # parser records the usage on ``DataItem.usage`` and emits a
     # PARTIAL_SUPPORT diagnostic so the narrowing is never silent.
     "COMP": _partial(
-        "COMP (binary) value semantics are mapped; record-area byte encoding "
-        "is not certified"
+        "COMP (binary) value semantics are mapped; the record-area bytes (big-endian, 1/2/4/8 bytes for 1-2/3-4/5-9/"
+        "10-18 digits) are certified only for the leaves of a RECORD SEQUENTIAL or INDEXED file record inside "
+        "engine/transformation/binary_record.py (GnuCOBOL 3.1.2: tests/integration/test_binary_record_oracle.py); "
+        "anywhere else the byte encoding is not certified"
     ),
     "COMP-1": _partial(
         "COMP-1 (single float) value semantics are mapped; byte encoding is "
@@ -421,8 +594,10 @@ CONSTRUCT_REGISTRY: dict[str, ConstructCapability] = {
         "not certified"
     ),
     "COMP-3": _partial(
-        "COMP-3 (packed decimal) value semantics are mapped; packed sign/byte "
-        "encoding is not certified"
+        "COMP-3 (packed decimal) value semantics are mapped; the packed bytes (digits/2+1 bytes, sign nibble C/D/F) "
+        "are certified only for the leaves of a RECORD SEQUENTIAL or INDEXED file record inside "
+        "engine/transformation/binary_record.py (GnuCOBOL 3.1.2: tests/integration/test_binary_record_oracle.py); "
+        "anywhere else the byte encoding is not certified"
     ),
     "COMP-5": _partial(
         "COMP-5 (native binary) value semantics are mapped; byte encoding is "
@@ -451,7 +626,8 @@ CONSTRUCT_REGISTRY: dict[str, ConstructCapability] = {
         "one-dimensional DISPLAY elementary WORKING-STORAGE items referenced "
         "only by subscript is classified SUPPORTED.  OCCURS DEPENDING ON fails "
         "closed with UNSUPPORTED_CONSTRUCT; whole-table references, group or "
-        "multi-dimension tables, INDEXED BY and KEY clauses stay PARTIAL"
+        "multi-dimension tables, ASCENDING/DESCENDING KEY clauses and tables outside the SEARCH / SET INDEX "
+        "subset stay PARTIAL (INDEXED BY with SEARCH and SET on indexes is certified)"
     ),
     "88-LEVEL": _supported(
         "88-level condition names lower to comparisons on their parent "
@@ -546,6 +722,12 @@ IR_TYPE_TO_CONSTRUCT: dict[str, str] = {
     StopRunStatement.__name__: "STOP RUN",
     ExitProgramStatement.__name__: "EXIT PROGRAM",
     AcceptStatement.__name__: "ACCEPT",
+    InspectStatement.__name__: "INSPECT",
+    SortStatement.__name__: "SORT",
+    ExitPerformStatement.__name__: "EXIT PERFORM",
+    SetIndexStatement.__name__: "SET INDEX",
+    SearchStatement.__name__: "SEARCH",
+    ExecSqlStatement.__name__: "EXEC SQL",
     GobackStatement.__name__: "GOBACK",
     InitializeStatement.__name__: "INITIALIZE",
     StringStatement.__name__: "STRING",
@@ -582,7 +764,7 @@ _SOURCE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("EXEC DLI", re.compile(r"(?<![\w-])EXEC\s+DLI(?![\w-])", re.IGNORECASE)),
     ("EXEC MQI", re.compile(r"(?<![\w-])EXEC\s+MQI(?![\w-])", re.IGNORECASE)),
     ("EVALUATE", re.compile(r"(?<![\w-])EVALUATE(?![\w-])", re.IGNORECASE)),
-    ("GO TO", re.compile(r"(?<![\w-])GO\s+TO(?![\w-])|(?<![\w-])GOTO(?![\w-])", re.IGNORECASE)),
+    # GO TO is decided on the whole program by control_flow.goto_plan_reasons (capability analyzer), not by a pattern
     ("SORT", re.compile(r"(?<![\w-])SORT(?![\w-])", re.IGNORECASE)),
     ("MERGE", re.compile(r"(?<![\w-])MERGE(?![\w-])", re.IGNORECASE)),
     # External utilities / system services — detection-first, same
@@ -601,7 +783,11 @@ _SOURCE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"(?<![\w-])SET\s+[A-Z0-9][\w-]*\s+TO\s+TRUE(?![\w-])", re.IGNORECASE,
     )),
     ("SET", re.compile(
-        r"(?<![\w-])SET(?!\s+[A-Z0-9][\w-]*\s+TO\s+TRUE(?![\w-]))(?![\w-])",
+        r"(?<![\w-])SET(?!\s+[A-Z0-9][\w-]*\s+TO\s+TRUE(?![\w-]))"
+        # the certified index forms: SET name... TO|UP BY|DOWN BY <one word> (a TRUE/FALSE or ADDRESS form is not one)
+        r"(?!\s+(?!ADDRESS(?![\w-]))[A-Z0-9][\w-]*(?:[\s,]+[A-Z0-9][\w-]*)*?\s+"
+        r"(?:TO\s+(?!(?:TRUE|FALSE|ADDRESS)(?![\w-]))|(?:UP|DOWN)\s+BY\s+)[A-Z0-9][\w-]*(?!\s*[-+*/(])\s*\.?(?:\s|$))"
+        r"(?![\w-])",
         re.IGNORECASE,
     )),
     ("ALTER", re.compile(r"(?<![\w-])ALTER(?![\w-])", re.IGNORECASE)),
@@ -706,24 +892,9 @@ def _strip_literals_and_comments(source: str) -> str:
     as code); ``*>`` starts a comment in both formats; literals use COBOL's
     doubled-quote escape (the old pattern looked for backslash escapes).
     """
-    from engine.transformation.source_format import (
-        compiler_visible_text,
-        detect_source_format,
-    )
+    from engine.transformation.source_format import comment_free_lines
 
-    fixed = detect_source_format(source) == "fixed"
-    kept: list[str] = []
-    for line in compiler_visible_text(source).splitlines():
-        if fixed and len(line) > 6 and line[6] in "*/Dd":
-            continue
-        if line.lstrip().startswith("*>") or (not fixed and line.lstrip()[:1] == "*"):
-            continue
-        without_literals = _QUOTED_LITERAL.sub(" ", line)
-        marker = without_literals.find("*>")
-        if marker >= 0:
-            without_literals = without_literals[:marker]
-        kept.append(without_literals)
-    return "\n".join(kept)
+    return "\n".join(_QUOTED_LITERAL.sub(" ", line) for line in comment_free_lines(source))
 
 
 def scan_constructs(source: str, *, restrict_to_procedure: bool = True) -> set[str]:
@@ -738,6 +909,12 @@ def scan_constructs(source: str, *, restrict_to_procedure: bool = True) -> set[s
     for key, pattern in _SOURCE_PATTERNS:
         if pattern.search(text):
             found.add(key)
+    # Real MQ / IMS call forms name their target in a literal, which the
+    # stripped text above no longer has (roadmap unit 2).
+    from engine.transformation.subsystem_calls import find_subsystem_calls
+
+    for call in find_subsystem_calls(source):
+        found.add("CALL MQI" if call.subsystem == "MQ" else "CALL DLI")
     return found
 
 

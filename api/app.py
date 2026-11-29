@@ -17,10 +17,13 @@ Endpoints:
   GET    /runs/{id}/verdict                      — verdict
   GET    /runs/{id}/report                       — modernization report
   GET    /runs/{id}/integrated-proof             — integrated proof status
+  GET    /runs/{id}/validation-summary           — deterministic validation summary (JSON or ?format=markdown)
   GET    /runs/{id}/approval                     — approval state + history
   POST   /runs/{id}/approval                     — approve (VERIFIED only) or reject
   GET    /runs/{id}/download                     — download generated ZIP
                                                    (APPROVED + re-verified)
+  GET    /runtimes                               — Java runtime targets and
+                                                   which are certified
   GET    /health                                 — liveness probe
   GET    /ready                                  — readiness probe (503 when
                                                    a gating dependency is down)
@@ -61,30 +64,41 @@ import time
 import zipfile
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from api.artifact_seal import read_verified_bundle
 from api.errors import ApiError, PayloadTooLargeError, ServiceError
+from api.discovery_routes import router as _discovery_router
+from api.vsam_routes import UPLOAD_PATH as _VSAM_UPLOAD_PATH
+from api.vsam_routes import configure as _configure_vsam
+from api.vsam_routes import router as _vsam_router
 from api.ingestion import IngestionError
+from enterprise.discovery.errors import IngestionError as DiscoveryIngestionError
 from api.limits import env_int_limit
 from api.logging_config import (
     REQUEST_ID_VAR,
     configure_logging,
     new_request_id,
 )
+from engine.transformation.runtime_registry import RUNTIME_TARGETS
+
 from api.models import (
     ApplicationCreate,
+    RuntimeTargetResponse,
     ApplicationResponse,
     ApprovalRequest,
     ApprovalResponse,
     ArtifactsResponse,
     ArtifactMetadata,
     ComparisonDetail,
+    DecompositionResponse,
     DiscoveryResponse,
+    EstateResponse,
+    GitIngestRequest,
     IngestResponse,
     IntegratedProofResult,
     IntegratedProofResponse,
@@ -227,6 +241,13 @@ class BodyLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
+        # The VSAM export upload streams straight to disk and its handler
+        # enforces an exact size (the manifest's dataset_bytes, itself bounded
+        # by the VSAM dataset quota), so the generic cap does not apply.
+        if scope.get("method", "").upper() == "PUT" and _VSAM_UPLOAD_PATH.match(scope.get("path", "")):
+            await self.app(scope, receive, send)
+            return
+
         limit = self._limit()
         declared: str | None = None
         for key, value in scope.get("headers", []):
@@ -318,6 +339,10 @@ async def _send_json_error_response(send, status: int, payload: bytes) -> None: 
 # Registered first, so it sits innermost in the stack: every later
 # `add_middleware` wraps it, keeping auth / security headers / CORS outside.
 app.add_middleware(BodyLimitMiddleware)
+app.include_router(_vsam_router)
+app.include_router(_discovery_router)
+# Late-bound: tests and deployments may replace ``_service`` after import.
+_configure_vsam(application_lookup=lambda app_id: _svc().get_application(app_id))
 
 # CORS: deny by default. Configure CONTROL_PLANE_ALLOWED_ORIGINS as a
 # comma-separated list (e.g. "https://app.example.com,https://admin.example.com")
@@ -447,6 +472,14 @@ def verify_production_auth_configuration() -> None:
             f"'production' and {sorted(v or '(unset)' for v in _KNOWN_NON_PRODUCTION_ENVIRONMENTS)}. "
             "Refusing to start in an unrecognised deployment environment."
         )
+    raw_roles = os.environ.get("CONTROL_PLANE_ROLE_TOKENS")
+    if raw_roles is not None and raw_roles.strip():
+        from api import rbac
+
+        try:
+            rbac.parse_role_tokens(raw_roles)
+        except rbac.RoleConfigError as error:
+            raise RuntimeError(f"Refusing to start: {error}") from error
     token = _expected_token()
     if env == _PRODUCTION_ENVIRONMENT and token is None:
         raise RuntimeError(
@@ -504,6 +537,22 @@ async def _require_api_token(request: Request, call_next):
     # follows is still fully authenticated.
     if request.method == "OPTIONS":
         return await call_next(request)
+    raw_roles = os.environ.get("CONTROL_PLANE_ROLE_TOKENS")
+    if raw_roles is not None and raw_roles.strip():
+        # Role mode (roadmap unit 19): each token carries a role; invalid configuration grants nothing.
+        from api import rbac
+
+        try:
+            role_tokens = rbac.parse_role_tokens(raw_roles)
+        except rbac.RoleConfigError:
+            return _unauthorized(request)
+        role = rbac.role_for_token(_presented_credential(request), role_tokens, token)
+        if role is None:
+            return _unauthorized(request)
+        if not rbac.allows(role, request.method, request.url.path):
+            return _forbidden(request, role)
+        request.state.role = role
+        return await call_next(request)
     if token is None:
         if production_environment_active():
             # Fail closed: a production process without a configured token
@@ -517,17 +566,45 @@ async def _require_api_token(request: Request, call_next):
     return await call_next(request)
 
 
-def _presented_token_matches(request: Request, token: str) -> bool:
+def _presented_credential(request: Request) -> str:
     header = request.headers.get("Authorization", "")
     provided = header[7:] if header.startswith("Bearer ") else ""
-    if not provided:
-        provided = request.headers.get("X-API-Key", "")
+    return provided or request.headers.get("X-API-Key", "")
+
+
+def _presented_token_matches(request: Request, token: str) -> bool:
+    provided = _presented_credential(request)
     return bool(provided) and _token_matches(provided, token)
+
+
+def _forbidden(request: Request, role: str) -> JSONResponse:
+    """403 for an authenticated caller whose role may not do this; audited with the role, never the token."""
+    logger.warning(
+        "authorization failed",
+        extra={
+            "event": "auth.forbidden",
+            "method": request.method,
+            "path": request.url.path,
+            "role": role,
+            "client": request.client.host if request.client else "",
+        },
+    )
+    response = JSONResponse(status_code=403, content={"detail": "Forbidden for this role"})
+    return _apply_security_headers(request, response)
 
 
 def _caller_authenticated(request: Request) -> bool:
     """True when this request would pass the token check of a protected route."""
     token = _expected_token()
+    raw_roles = os.environ.get("CONTROL_PLANE_ROLE_TOKENS")
+    if raw_roles is not None and raw_roles.strip():
+        from api import rbac
+
+        try:
+            role_tokens = rbac.parse_role_tokens(raw_roles)
+        except rbac.RoleConfigError:
+            return False
+        return rbac.role_for_token(_presented_credential(request), role_tokens, token) is not None
     if token is None:
         return not production_environment_active()
     return _presented_token_matches(request, token)
@@ -908,10 +985,14 @@ def modernize_application(
         ),
     )
 
+    from api.readiness import public as _public_readiness
+
+    stored = _svc().stored_readiness(app_id)
     return ModernizeResponse(
         run_id=run.id,
         application_id=run.application_id,
         stage=run.stage,
+        readiness=_public_readiness(stored) if stored else None,
     )
 
 
@@ -950,7 +1031,50 @@ async def ingest_application(
         discovery=_public(discovery),
         detected_name=discovery.get("detected_name", ""),
         top_level_entries=discovery.get("top_level_entries", []),
+        readiness=discovery.get("readiness"),
     )
+
+
+@app.post("/applications/{app_id}/ingest/git", response_model=IngestResponse, status_code=201)
+async def ingest_application_git(app_id: str, body: GitIngestRequest) -> IngestResponse:
+    """Ingest a Git repository (https only) pinned to one commit, then run the same discovery and gate as a ZIP upload."""
+    url = body.url.strip()
+    if not url.lower().startswith("https://"):
+        raise _error(400, "Only https:// Git URLs are accepted")
+    try:
+        discovery = await run_in_threadpool(lambda: _svc().ingest_application_git(app_id, url, body.ref))
+    except (IngestionError, DiscoveryIngestionError) as exc:
+        # A refused Git source (SSRF policy, submodules, symlinks, limits, ...): explicit 400 with the reason, never a path.
+        raise _error(400, getattr(exc, "message", None) or str(exc))
+    app = _svc().get_application(app_id)
+    return IngestResponse(
+        application_id=app_id,
+        workspace_path=_public(app.cobol_source_path or ""),
+        source_file_count=discovery["source_file_count"],
+        total_size_bytes=discovery["total_size_bytes"],
+        discovery=_public(discovery),
+        detected_name=discovery.get("detected_name", ""),
+        top_level_entries=discovery.get("top_level_entries", []),
+        readiness=discovery.get("readiness"),
+    )
+
+
+@app.get("/applications/{app_id}/readiness")
+async def get_application_readiness(app_id: str) -> dict:
+    """Discovery readiness of the application's source: BLOCKED (modernization refused), NOT_SUPPORTED (listed) or READY."""
+    return await run_in_threadpool(_svc().application_readiness, app_id)
+
+
+@app.post("/applications/{app_id}/readiness/refresh")
+async def refresh_application_readiness(app_id: str) -> dict:
+    """Re-run discovery over the application's source and replace the stored readiness."""
+    return await run_in_threadpool(lambda: _svc().application_readiness(app_id, refresh=True))
+
+
+@app.get("/applications/{app_id}/blueprint")
+async def get_application_blueprint(app_id: str) -> dict:
+    """The verified Application Blueprint the application's ingested source is pinned to (Stage 1)."""
+    return await run_in_threadpool(lambda: _svc().application_blueprint(app_id))
 
 
 @app.get("/applications/{app_id}/discovery", response_model=DiscoveryResponse)
@@ -962,6 +1086,7 @@ def get_application_discovery(app_id: str) -> DiscoveryResponse:
 
     from api.ingestion import discover_application
     discovery = discover_application(Path(app.cobol_source_path), app_id)
+    binding = _svc().source_binding(app_id)
 
     # Every response body is redacted in production, not only run errors
     # (audit F4).
@@ -977,6 +1102,108 @@ def get_application_discovery(app_id: str) -> DiscoveryResponse:
         total_size_bytes=discovery.total_size_bytes,
         discovery_success=discovery.discovery_success,
         discovery_errors=_public(discovery.discovery_errors),
+        checkpoint_id=binding["checkpoint_id"],
+        blueprint_id=binding["blueprint_id"],
+    )
+
+
+@app.post("/applications/{app_id}/vsam/migrate", status_code=201)
+async def migrate_vsam_dataset(
+    app_id: str,
+    request: Request,
+    dataset: UploadFile = File(...),
+    options: str = Form(...),
+) -> dict:
+    """Migrate one uploaded dataset of a file the application declares (layout, keys and organization come
+    from the application's own FD).  A refusal is a stored, named result - never a downloadable artifact."""
+    from api import vsam_migration
+
+    app = _svc().get_application(app_id)
+    if app.cobol_source_path is None:
+        raise _error(404, "No source has been ingested for this application")
+    await run_in_threadpool(_svc().require_source_ready, app_id)  # same discovery readiness gate as modernize
+    _guard_content_length(request)
+    parsed = await run_in_threadpool(_vsam_call, vsam_migration.parse_options, options)
+    data = await _read_upload_bounded(
+        dataset, remaining=[_env_limit("CONTROL_PLANE_MAX_REQUEST_BYTES", _DEFAULT_MAX_REQUEST_BYTES)])
+    report, output = await run_in_threadpool(
+        _vsam_call, vsam_migration.execute, Path(app.cobol_source_path), app_id, data, parsed)
+    await run_in_threadpool(_vsam_call, vsam_migration.store, app_id, report, output)
+    return _public(report)
+
+
+@app.get("/applications/{app_id}/vsam/migrations/{migration_id}")
+def get_vsam_migration(app_id: str, migration_id: str) -> dict:
+    """The stored report of a migration."""
+    from api import vsam_migration
+
+    _svc().get_application(app_id)
+    report = _vsam_call(vsam_migration.load_report, app_id, migration_id)
+    if report is None:
+        raise _error(404, "No such migration")
+    return _public(report)
+
+
+@app.get("/applications/{app_id}/vsam/migrations/{migration_id}/download")
+def download_vsam_migration(app_id: str, migration_id: str):
+    """The converted dataset; only a RECONCILED migration whose stored bytes still match its hash is served."""
+    from api import vsam_migration
+
+    _svc().get_application(app_id)
+    data = _vsam_call(vsam_migration.load_output, app_id, migration_id)
+    if data is None:
+        raise _error(404, "No downloadable output for this migration")
+    return StreamingResponse(io.BytesIO(data), media_type="application/octet-stream")
+
+
+def _vsam_call(function, *args):
+    """Run a migration-module call, turning its named refusals into 400s."""
+    from api import vsam_migration
+
+    try:
+        return function(*args)
+    except vsam_migration.VsamRequestError as exc:
+        raise ServiceError(str(exc)) from exc
+
+
+@app.get("/applications/{app_id}/estate", response_model=EstateResponse)
+def get_application_estate(app_id: str) -> EstateResponse:
+    """Read-only estate graph: programs, copybooks, jobs, datasets and subsystem references."""
+    app = _svc().get_application(app_id)
+    if app.cobol_source_path is None:
+        raise _error(404, "No source has been ingested for this application")
+
+    from api.estate import compute_estate
+
+    body = compute_estate(Path(app.cobol_source_path), app_id)
+    return EstateResponse(
+        application_id=app_id,
+        summary=_public(body["summary"]),
+        nodes=_public(body["nodes"]),
+        edges=_public(body["edges"]),
+        discovery_errors=_public(body["discovery_errors"]),
+    )
+
+
+@app.get("/applications/{app_id}/decomposition", response_model=DecompositionResponse)
+def get_application_decomposition(app_id: str) -> DecompositionResponse:
+    """Read-only decomposition proposal; it always requires review and generates nothing."""
+    app = _svc().get_application(app_id)
+    if app.cobol_source_path is None:
+        raise _error(404, "No source has been ingested for this application")
+
+    from api.estate import compute_decomposition
+
+    body = compute_decomposition(Path(app.cobol_source_path), app_id)
+    return DecompositionResponse(
+        application_id=app_id,
+        review_required=body["review_required"],
+        service_count=body["service_count"],
+        services=_public(body["services"]),
+        couplings=_public(body["couplings"]),
+        unassigned=body["unassigned"],
+        notes=body["notes"],
+        discovery_errors=_public(body["discovery_errors"]),
     )
 
 
@@ -1130,6 +1357,23 @@ def get_run_report(run_id: str) -> ModernizationReportResponse:
         application_id=run.application_id,
         report=_public(report),
     )
+
+
+@app.get("/runs/{run_id}/validation-summary")
+def get_run_validation_summary(run_id: str, format: str = "json"):
+    """Deterministic validation summary: Conversion, Compilation (with the JDK),
+    Runtime, Business equivalence, named unsupported constructs, warnings and
+    what is not proven.  Every field is derived from stored evidence; a run
+    without a verdict answers 404.  ``?format=markdown`` renders the same data.
+    """
+    from engine.verification.validation_summary import render_markdown
+
+    if format not in ("json", "markdown"):
+        raise _error(422, "format must be 'json' or 'markdown'")
+    summary = _public(_svc().get_validation_summary(run_id))
+    if format == "markdown":
+        return PlainTextResponse(render_markdown(summary), media_type="text/markdown")
+    return summary
 
 
 @app.get("/runs/{run_id}/integrated-proof", response_model=IntegratedProofResponse)
@@ -1298,6 +1542,21 @@ def download_generated(run_id: str) -> StreamingResponse:
 # Health / readiness
 # ---------------------------------------------------------------------------
 
+@app.get("/runtimes", response_model=list[RuntimeTargetResponse])
+def list_runtimes() -> list[RuntimeTargetResponse]:
+    """The Java runtime targets and which of them are certified.
+
+    Read from the single runtime registry; the frontend selector offers only
+    the certified rows, and ``POST /applications`` rejects the others.
+    """
+    return [
+        RuntimeTargetResponse(
+            key=t.key, label=t.label, certified=t.certified, note=t.note
+        )
+        for t in RUNTIME_TARGETS
+    ]
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     """Liveness only: the process answers. Use ``/ready`` for dependencies."""
@@ -1373,7 +1632,12 @@ def ready(request: Request) -> JSONResponse:
     active, limit = _service.job_slots()
     checks["jobs"] = {"active": active, "limit": limit, "gating": False}
 
-    ready_ok = db_ok and not ws_problems and staging_ok
+    from api.discovery_routes import seal_key_problem
+
+    seal_problem = seal_key_problem()
+    checks["checkpoint_seal"] = {"ok": seal_problem is None, "detail": seal_problem or "checkpoint seal key configured or not required"}
+
+    ready_ok = db_ok and not ws_problems and staging_ok and seal_problem is None
     if production_environment_active() and not _caller_authenticated(request):
         # The probe is unauthenticated: an anonymous production caller gets
         # the verdict per check, not server paths, error text or load.

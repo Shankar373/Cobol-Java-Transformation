@@ -3,13 +3,32 @@
 > **Baseline note (BL-009, 2026-10-10):** the commit SHA and CI run IDs recorded
 > below are a *dated snapshot* of the state when this document was written, not a
 > live pointer. The current verified commit, its CI run IDs and their conclusions are
-> recorded in `opencode.md` (live checkpoint) and `docs/BACKLOG.md` (defect log).
+> recorded in `docs/PROTOTYPE_HANDOFF.md` and `docs/audits/EXECUTION_LEDGER.md` (the live record as of the
+> 2026-11-12 audit; `opencode.md` and `docs/BACKLOG.md` are historical).
 > Do not treat the SHAs/CI numbers below as current without checking those two files.
 
 Known-issues baseline (dated snapshot of 2026-10-10; corrected 2026-10-16, Phase 12 F-02): fedb7dd0c55163d711a9c8abc7333e4e3fc3cba4 (Phase A), Push CI #417 / PR CI #418 GREEN — live baseline/CI: `opencode.md`.
 Lifecycle/persistence/API security hardening has since been applied on top of this baseline.
 
 ## Open material issues
+
+### Layer 3 knowledge graph: limitations kept by decision (2026-11-18)
+
+- **Duplicate dependency parsers remain.** `engine/transformation/application_discovery.py`, `copybook_resolver.py` and
+  `cobol_parser.py` still parse CALL/COPY for the capability analyzer (they keep source spelling and USING arguments).
+  The estate view and API now read the graph; the remaining parsers are listed with a justification in
+  `tests/discovery/test_engine_graph_lint.py`. Retiring them is Layer 6-8 work (inventory shrink-only; see `docs/architecture/LAYER_MODEL.md` and ADR-0013).
+- **IMS / MQ relation names.** Edges use `uses-ims` / `uses-mq` with an operation in `detail`; the finer relations
+  `ims-call`, `mq-put`, `mq-get` exist in the schema but are not emitted (renaming needs a coordinated resolver and UI change).
+- **`verified-by` is not automatic.** The pipeline records `generated-from`; `verified-by` needs a caller to invoke
+  `record_verification` after a VERIFIED verdict (Docker lane not wired).
+- **Manifest vs final overlay id.** The evidence manifest carries the generation-stage overlay id; the final overlay
+  (with `verified-by`) has a different id and the same `parent_graph_id`.
+- **Java mapping is name-based** (regex class/method scan, ambiguity refused); unknown support classes fail closed.
+- **Data flow** is intra-program only (MOVE/compute, file and table I/O); inter-program propagation is Layer 5 (project-wide semantic facts, ADR-0013); it starts only after Phase 0 / Layer 4 closure.
+- **UI**: the node-link view is a capped (60 nodes) deterministic ring layout, not force-directed; reached from the Discovery page, no deep link.
+- **Fixed format column 72**: an `EXEC` block whose `END-EXEC` lies past column 72 is reported as `EXEC_NOT_CLOSED` (a blocking scanner error) instead of silently mis-attributing the next statement.
+- **10k-file scale**: only the graph pipeline is benchmarked at 10k; `discover()` is sub-quadratic (ratio ~2-3 per doubling) but slower per file.
 
 ### Full-audit limitations kept by decision (2026-11-03)
 
@@ -355,3 +374,32 @@ CI-validated (no push authorization); roadmap R-1 in
 `docs/reports/archive/UNIVERSAL_RUNTIME_PROOF_AUDIT_AND_IMPLEMENTATION_PLAN.md` covers commit + exact-SHA CI.
 
 Historical forensic reports remain evidence of what was true at their recorded time.
+## Layer 4 (2026-11-22)
+
+- Conditional compilation outside the evaluated >>DEFINE/>>IF subset is refused by name (CONDITIONAL_COMPILATION_UNEVALUATED); unevaluated directives keep all branches.
+- OO COBOL, SCREEN SECTION, VARIABLE reference format refused by name before parsing.
+- Library order is wired through the API run path: the readiness record (`api/readiness.py`) carries discovery's per-program orders (`enterprise.discovery.resolve.program_library_orders`: SYSLIB DD, else JCLLIB ORDER, per step that runs the program, else compile `-I`), `ModernizationConfig.library_orders` hands them to `ApplicationDiscovery.discover` and `ApplicationGenerator.generate` (`orders=` accepts one list or `PROGRAM-ID -> orders`), and each program resolves ITS copybook; a name resolved to different files by different programs is merged per program (no shared model class). Bounds: a program with no JCL/compile facts, or defined in more than one file, gets no orders (unchanged ambiguity error); the discovery graph still has ONE `copybook:NAME` node per name, so with differing per-program orders the node shows the first program's winner while every edge lists the candidates; FD-section COPY expansion does not use orders; `DD` concatenations with symbolic/GDG names map to directories only by the documented dataset-name rule (full dotted name against directory components, else last qualifier, else undecided). Not CI-validated yet.
+- Dialect profile ids reach real manifests: the readiness record carries `[file, profile_id]` pairs from the discovery report's `DialectProfile`s, `PipelineConfig.dialect_profiles` seals them in the evidence manifest (conditional key `dialect_profiles`; manifests without them keep their exact hash), and `OracleIdentity.profile_id` is set only when the run has exactly one profiled file (several files: pairs only, no single id). `EvidenceIntegrityValidator` rejects malformed/duplicate pairs and an oracle `profile_id` that is not a recorded pair (`PROFILE_BINDING_MISMATCH`). The producer manifest (`engine/transformation/manifest.py`) does not record profile ids (not changed: it would alter hashes of untouched output).
+- Positions, mixed format and COPY origins (engine face): the parser's code lines carry physical line numbers through `CobolParser.last_line_map`, but the frozen IR still has no source positions (statements and data items cannot be traced to `file:line` yet; `last_line_map` is empty when a rewriting pass changes the line count in a way that cannot be mapped). Tabs are not expanded on the engine face while discovery expands them to 8 columns (`expandtabs`), and the engine splits physical lines on `\n` while discovery uses `splitlines()` (form feed / lone CR): token parity is proven for space-indented sources only. A `*>` comment on a fixed-format line that is then continued is cut at the end of the folded line on the engine face but before folding on discovery. Free-format `CBL`/`PROCESS`/`-INC` cards are not recognised (cards exist in fixed segments only; discovery's old raw re-read accepted them). The origin map names the COPY statement (not a copybook line, `exact=False`) when a REPLACING text itself contains a newline; the FD expansion map is not yet consumed by the parser to report findings at copybook lines. Raw readers still outside the one reader: `engine/transformation/application_discovery.py:450` (`source.splitlines()` line scan), `copybook_model.parse_copybook`/`_parse_copybook_expanded` (`text.splitlines()` into `parse_data_description_lines`), `copybook_model._strip_sequence_numbers` (regex re-slicing after `compiler_visible_text`), the per-line scans in `semantic_capability.py:902` and `subsystem_calls.py:72`, `application_discovery._scan_call_copy`, the FILE SECTION locators in `fd_copybooks.py` (regex on raw text), and discovery's `scan_infra.py`/`scan_jcl.py`/`jcl_syntax.py` (non-COBOL). `COMPILER_CARD_UNHANDLED` and `DIALECT_UNDETERMINED` (named in the audit) are not implemented.
+- Layer 4 residual owner decisions are listed in `docs/discovery/LAYER4_RESIDUAL_DISPOSITION.md`: compiler-option deny-list
+  (`COMPILER_CARD_UNHANDLED`), whether `DIALECT_UNDETERMINED` should ever refuse, tab / line-terminator / lone-CR policy
+  (discovery and engine diverge; pinned as strict xfails), the `external_dependency_edges` column-6 comment fixture, wiring
+  `-std=` into the oracle (not recommended without a customer-compiler differential) and JCL flavour detection (needs real
+  samples). Layer 5 has a design only (`docs/architecture/LAYER5_DESIGN.md`); it has not started.
+- CI: a cold image-layer cache makes the six Docker-lane shards rebuild the OCESQL image concurrently (6-13 min each in the
+  first run; cause not isolated). Warm, the lane takes about 14 min. See `docs/operations/CI_LEVELS.md`.
+
+## Layer 13 — evidence, contracts and audit trail (2026-11-25)
+
+- **The contract subsystem has no production caller.** `ContractValidator` and `load_artifact_contract` / `load_oracle_contract` /
+  `load_verdict_contract` are referenced only from tests; nothing in `engine/` or `api/` loads a contract at run time. Every
+  guarantee `contracts/ARTIFACT_CONTRACT_SPEC.md` demands of a run *is* enforced — by duplication instead of by the contract
+  object: an unregistered `artifact_type` and a declared `comparator_id` that disagrees with the registry raise by name in
+  `engine/pipeline.py`; `NormalizationPolicy.__post_init__` refuses the six forbidden normalizations at construction and
+  `_normalize` refuses any normalization the comparator does not implement; `FailurePolicy.__post_init__` refuses a state
+  outside its fail-closed vocabulary. The loader itself is now faithful (L13-P3, `tests/test_layer13_contract_loader_fidelity.py`),
+  so a contract read by any future caller says what the document says. Wiring `ContractValidator` into the pipeline would make the
+  registry and the contract two sources of truth for the same five artifact types and is an owner decision, not an audit fix.
+- **L13-P1/P2/P3 were not run on the real Docker lane locally.** The seal-binding, artifact-role and contract-loader suites are
+  hermetic (10,302 fast-gate tests pass locally); the certification and dispatched full-integration workflows on this SHA are the
+  authority for the four-runtime lane, as stated in `docs/architecture/LAYER13_DESIGN.md` §2.

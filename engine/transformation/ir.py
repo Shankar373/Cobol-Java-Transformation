@@ -280,7 +280,26 @@ class DataItem:
     # the record-area byte *encoding* of the non-DISPLAY usages is not, so it
     # is recorded explicitly rather than silently dropped.
     usage: str | None = None
+    # Numeric-edited item (``PIC ZZ,ZZ9.99``): stored as the edited character
+    # string of ``pic_length`` characters (``pic_type`` is ALPHANUMERIC, so
+    # DISPLAY, MOVE to PIC X, STRING and group views treat it as text).
+    # ``edit_pic`` is the picture with repeat counts expanded; a MOVE of a
+    # number into the item runs it through ``CobolEdit``.  See
+    # ``engine.transformation.numeric_edited`` for the certified subset.
+    edit_pic: str | None = None
+    blank_when_zero: bool = False
     children: tuple[DataItem, ...] = ()
+    #: Index names declared by ``OCCURS ... INDEXED BY a b``; each is an occurrence-number item.
+    indexed_by: tuple[str, ...] = ()
+    #: ``ASCENDING|DESCENDING KEY IS <this item>`` on an elementary table (SEARCH ALL); empty otherwise.
+    key_order: str = ""
+    #: Clauses that change storage size or placement, recorded so a record layout can be derived
+    #: honestly (ADR-0009).  Lowering does not use them; the defaults reproduce the earlier IR.
+    #: ``SIGN IS LEADING|TRAILING`` ("" when absent); ``SEPARATE [CHARACTER]`` adds one byte.
+    sign_position: str = ""
+    sign_separate: bool = False
+    synchronized: bool = False  # SYNC / SYNCHRONIZED: slack bytes for alignment
+    justified: bool = False  # JUSTIFIED / JUST RIGHT
 
     @property
     def is_alphanumeric(self) -> bool:
@@ -398,6 +417,12 @@ class FileDefinition:
     # FD metadata
     record_contains: int | None = None  # RECORD CONTAINS n CHARACTERS
     block_contains: int | None = None  # BLOCK CONTAINS n RECORDS
+    # What ``container_path`` is: a quoted file name (LITERAL) or an upper-case
+    # DD name (DDNAME: ``ASSIGN TO CUSTFILE``), which the runtime resolves
+    # from the environment exactly as GnuCOBOL does (roadmap unit 4).
+    assign_kind: str = "LITERAL"
+    # An SD (sort description) entry: the work file of a SORT statement, never opened by the program.
+    is_sort_file: bool = False
 
 
 @dataclass(frozen=True)
@@ -687,6 +712,7 @@ class DisplayStatement:
     parts: tuple[str, ...] = ()
     destination: str = "STDOUT"
     structured_parts: tuple[Expression, ...] = ()  # structured expressions
+    no_advancing: bool = False  # WITH NO ADVANCING: no line terminator after the operands
 
 
 @dataclass(frozen=True)
@@ -760,6 +786,108 @@ class InitializeStatement:
     replacing: str = ""
 
 
+@dataclass(frozen=True)
+class InspectStatement:
+    """INSPECT target TALLYING | REPLACING | CONVERTING ... (literal operands only).
+
+    ``phrases`` carries the parsed phrases (``engine.transformation.inspect_statement``);
+    ``reasons`` names every clause outside the certified subset so the lowering can fail
+    closed by name instead of running with different semantics.
+    """
+
+    target: str = ""
+    mode: str = ""  # TALLYING | REPLACING | CONVERTING | "" (unrecognised form)
+    counter: str = ""
+    phrases: tuple = ()
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ExecSqlStatement:
+    """One ``EXEC SQL ... END-EXEC`` region.
+
+    Captures the SQL text, its kind, the host variables it reads (``inputs``) and fills
+    (``outputs`` -- the ``INTO`` list), indicator variables, ``WHENEVER`` directives and
+    ``INCLUDE`` members.  There is no Java mapping yet: the mapper refuses it, so the
+    construct stays UNSUPPORTED while the IR is faithful.  ``block`` is the parsed
+    ``EmbeddedSqlBlock`` (statements the SQL parser cannot model stay listed in
+    ``block.unsupported_statements``).
+    """
+
+    sql: str = ""
+    kind: str = ""
+    inputs: tuple[str, ...] = ()
+    outputs: tuple[str, ...] = ()
+    indicators: tuple[str, ...] = ()
+    #: ``(condition, action, label)`` for WHENEVER, else empty.
+    whenever: tuple[str, ...] = ()
+    #: ``INCLUDE`` member (``SQLCA``, a DCLGEN member), else empty.
+    include: str = ""
+    block: object = None
+    terminated: bool = True
+
+
+@dataclass(frozen=True)
+class SortStatement:
+    """SORT or MERGE sd ON ASCENDING|DESCENDING KEY k... USING f... GIVING g (file-to-file subset).
+
+    ``reasons`` names every clause outside the certified subset (INPUT/OUTPUT PROCEDURE, several USING or
+    GIVING files, COLLATING SEQUENCE, no key) so the lowering fails closed by name.
+    """
+
+    sort_file: str = ""
+    keys: tuple[tuple[str, str], ...] = ()  # (data-name, ASCENDING | DESCENDING)
+    using: tuple[str, ...] = ()
+    giving: tuple[str, ...] = ()
+    reasons: tuple[str, ...] = ()
+    kind: str = "SORT"  # SORT | MERGE
+
+
+@dataclass(frozen=True)
+class SetIndexStatement:
+    """SET idx... TO value | UP BY n | DOWN BY n, and SET integer-item TO idx (index forms only).
+
+    ``mode`` is TO, UP or DOWN; ``value`` is the raw operand (an integer literal or a name). Whether the
+    names are indexes or integer items is decided with the data division in the lowering.
+    """
+
+    targets: tuple[str, ...] = ()
+    mode: str = "TO"
+    value: str = ""
+
+
+@dataclass(frozen=True)
+class SearchWhen:
+    """One WHEN clause of a SEARCH: its condition text and statements."""
+
+    condition: str = ""
+    body: tuple = ()
+    structured_condition: object = None
+
+
+@dataclass(frozen=True)
+class SearchStatement:
+    """SEARCH [ALL] table [VARYING item] [AT END ...] WHEN cond ...
+
+    ``is_all`` marks ``SEARCH ALL``.  It is lowered only in the bounded form certified in
+    ``search_lowering`` (an equality ``WHEN table(idx) = value`` on a table declared with a
+    KEY clause); every other ``SEARCH ALL`` shape carries ``reasons`` and is refused by name.
+    """
+
+    table: str = ""
+    varying: str = ""
+    whens: tuple[SearchWhen, ...] = ()
+    at_end: tuple = ()
+    has_at_end: bool = False
+    reasons: tuple[str, ...] = ()
+    is_all: bool = False
+
+
+@dataclass(frozen=True)
+class ExitPerformStatement:
+    """EXIT PERFORM: leave the innermost inline PERFORM (the loop's own statement list)."""
+
+
 # Union type for all statements
 Statement = (
     OpenStatement
@@ -788,6 +916,12 @@ Statement = (
     | GobackStatement
     | InitializeStatement
     | AcceptStatement
+    | InspectStatement
+    | ExecSqlStatement
+    | SortStatement
+    | SetIndexStatement
+    | SearchStatement
+    | ExitPerformStatement
 )
 
 
@@ -924,6 +1058,8 @@ class CobolProgram:
     entry_points: tuple[str, ...] = ()  # ENTRY statements
     linkage_section: tuple[DataItem, ...] = ()
     using_parameters: tuple[str, ...] = ()
+    #: ``EXEC SQL INCLUDE`` members (SQLCA, DCLGEN host-structure members), source order.
+    sql_includes: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -969,6 +1105,10 @@ class FileDependency:
     file_name: str  # COBOL file name
     operation: str  # READ, WRITE, OPEN, CLOSE
     mode: str = ""  # INPUT, OUTPUT, I-O, EXTEND
+    # Why ``file_name`` could not be resolved to a file ("" when it was, or when
+    # the name is simply undeclared): a record declared under several FDs is
+    # reported as ambiguous with the FDs that declare it (G-23).
+    ownership_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -980,7 +1120,33 @@ class DependencyEdge:
     source: str  # source program ID
     target: str  # target program ID or resource
     edge_type: str  # CALL, COPY, FILE_READ, FILE_WRITE, ENTRY
-    metadata: str = ""  # additional information
+    #: Legacy free text.  Accepted on construction (parsed into the typed fields below, nothing dropped) and rendered
+    #: back canonically from them, so it is a *derived view*, never a source of truth.  Read the typed fields.
+    metadata: str = ""
+    resolution: str = ""  # RESOLVED | UNRESOLVED | AMBIGUOUS | "" (not a resolvable relation)
+    call_type: str = ""  # STATIC | DYNAMIC | "" (CALL edges only)
+    mode: str = ""  # file open mode of a FILE edge
+    attributes: tuple[tuple[str, str], ...] = ()  # any other legacy key=value pairs, sorted
+
+    def __post_init__(self) -> None:
+        typed = {"resolution": self.resolution, "call_type": self.call_type, "mode": self.mode}
+        extra = dict(self.attributes)
+        for part in (self.metadata or "").split(";"):
+            key, sep, value = part.partition("=")
+            if not sep:
+                continue
+            if key in typed:
+                if not typed[key]:
+                    typed[key] = value
+            else:
+                extra.setdefault(key, value)
+        attributes = tuple(sorted(extra.items()))
+        rendered = ";".join(f"{k}={typed[k]}" for k in ("resolution", "call_type", "mode") if typed[k])
+        rendered = ";".join(filter(None, (rendered, *(f"{k}={v}" for k, v in attributes))))
+        for name, text in typed.items():
+            object.__setattr__(self, name, text)
+        object.__setattr__(self, "attributes", attributes)
+        object.__setattr__(self, "metadata", rendered)
 
 
 @dataclass(frozen=True)
@@ -1183,6 +1349,8 @@ class JclDD:
     sysout: str = ""  # SYSOUT= value
     is_temporary: bool = False  # temporary dataset (SYSOUT=* or DSN=&&...)
     is_inline: bool = False  # inline data (DD * or DD DATA)
+    inline_data: tuple[str, ...] = ()  # the records of a DD * / DD DATA stream
+    is_dummy: bool = False  # DD DUMMY
 
 
 @dataclass(frozen=True)

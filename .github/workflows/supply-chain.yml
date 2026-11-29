@@ -32,12 +32,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # No job pushes: do not leave the token in .git/config.
           persist-credentials: false
       - name: Set up Python
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
           cache: pip
@@ -60,6 +60,11 @@ jobs:
           # only) but runs in CI: it is audited too (audit D4 lock split).
           python -m pip_audit -r requirements-dev.lock --format=json --desc \
             | tee test-artifacts/supply-chain/pip-audit-dev.json
+          # The type-check and coverage gates run in CI too (roadmap unit 19): audited like the rest.
+          python -m pip_audit -r requirements-typecheck.lock --format=json --desc \
+            | tee test-artifacts/supply-chain/pip-audit-typecheck.json
+          python -m pip_audit -r requirements-coverage.lock --format=json --desc \
+            | tee test-artifacts/supply-chain/pip-audit-coverage.json
       - name: Python SBOM (CycloneDX)
         run: |
           set -o pipefail
@@ -70,11 +75,17 @@ jobs:
           python -m cyclonedx_py requirements -i requirements-dev.lock \
             --output-format JSON \
             --output-file test-artifacts/supply-chain/sbom-python-dev.cyclonedx.json
+          python -m cyclonedx_py requirements -i requirements-typecheck.lock \
+            --output-format JSON \
+            --output-file test-artifacts/supply-chain/sbom-python-typecheck.cyclonedx.json
+          python -m cyclonedx_py requirements -i requirements-coverage.lock \
+            --output-format JSON \
+            --output-file test-artifacts/supply-chain/sbom-python-coverage.cyclonedx.json
           python -m pip freeze --exclude-editable \
             | tee test-artifacts/supply-chain/pip-freeze.txt
       - name: Upload Python supply-chain artifacts
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: supply-chain-python
           path: test-artifacts/supply-chain/**
@@ -90,25 +101,35 @@ jobs:
         working-directory: frontend
     steps:
       - name: Check out source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # No job pushes: do not leave the token in .git/config.
           persist-credentials: false
       - name: Set up Node.js
-        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: Install frontend dependencies
         run: npm ci
-      - name: npm audit (JSON report)
+      - name: npm audit - production dependencies (strict, no exception)
+        run: npm audit --omit=dev
+      - name: npm audit - complete tree (JSON report + gate with the scoped exception)
         run: |
           # BL-143: pipefail (see python-audit) — npm audit findings must
           # fail this step, not be masked by tee's exit status.
+          # The only exception is GHSA-fc5q-39xc-vjpf (picomatch, dev tooling,
+          # no upstream fix): docs/supply-chain/NPM_AUDIT_EXCEPTION.md. The
+          # gate fails on every other finding and expires by itself.
           set -o pipefail
           mkdir -p ../test-artifacts/supply-chain
-          npm audit --json | tee ../test-artifacts/supply-chain/npm-audit.json
+          # `npm audit` exits non-zero when it finds anything; the gate decides.
+          npm audit --json > ../test-artifacts/supply-chain/npm-audit.json || true
+          latest="$(npm view picomatch version 2>/dev/null || true)"
+          prod_tree="$(npm ls picomatch --omit=dev --json 2>/dev/null || true)"
+          [ -n "$prod_tree" ] || prod_tree='{}'
+          python3 ../tools/npm_audit_gate.py --prod-tree "$prod_tree" --latest-picomatch "$latest" < ../test-artifacts/supply-chain/npm-audit.json
       - name: Frontend SBOM (CycloneDX)
         run: |
           set -o pipefail
@@ -118,7 +139,7 @@ jobs:
           npm ls --all --json | tee ../test-artifacts/supply-chain/npm-ls.json
       - name: Upload frontend supply-chain artifacts
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: supply-chain-frontend
           path: test-artifacts/supply-chain/**
@@ -132,12 +153,12 @@ jobs:
     needs: [python-audit, frontend-audit]
     steps:
       - name: Check out source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # No job pushes: do not leave the token in .git/config.
           persist-credentials: false
       - name: Set up Python
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
       - name: Build release dependency manifest
@@ -148,7 +169,7 @@ jobs:
           cat test-artifacts/supply-chain/dependency-manifest.json
       - name: Upload release manifest
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: supply-chain-manifest
           path: test-artifacts/supply-chain/dependency-manifest.json
@@ -168,6 +189,9 @@ jobs:
     # J1/J3); making this a gate belongs to that decision. Findings are
     # uploaded as artifacts and printed in the log.
     name: Image + Java dependency scan (Trivy, report-only)
+    # Scheduled (weekly), manual and release-tag runs only: a report-only scan that gates nothing does not
+    # belong on every push. The GATING audits (python-audit, frontend-audit) still run on every push.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -176,19 +200,33 @@ jobs:
       TRIVY_IMAGE: aquasec/trivy@sha256:665030f4d33a82c1e8d9d5e0453365842236723c1ee5cc3becca698268e66a56
     steps:
       - name: Check out source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # No job pushes: do not leave the token in .git/config.
           persist-credentials: false
+      - name: Set up Docker Buildx (docker-container builder; host-network entitlement for the build retry fallback)
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          buildkitd-flags: --allow-insecure-entitlement network.host
+      - name: Restore the image layer cache (same Dockerfiles and pins; a cached build equals a cold build)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/buildx-cache
+          key: buildx-${{ runner.os }}-${{ hashFiles('Dockerfile.gnucobol', 'Dockerfile.ocesql-pg', 'Dockerfile.maven-offline', 'docker/maven-precache/**', 'docker/gnucobol-s390x/**', 'scripts/ci/build-image.sh') }}
+          restore-keys: |
+            buildx-${{ runner.os }}-
+      - name: Tell scripts/ci/build-image.sh where the layer cache lives
+        run: echo "DOCKER_BUILDX_CACHE_ROOT=${{ runner.temp }}/buildx-cache" >> "$GITHUB_ENV"
       - name: Build images
         run: |
           bash scripts/ci/build-image.sh Dockerfile.gnucobol gnucobol-ocesql:scan
+          bash scripts/ci/build-image.sh Dockerfile.ocesql-pg ocesql-pg:scan
           bash scripts/ci/build-image.sh Dockerfile.maven-offline maven-offline-springboot:scan
           bash scripts/ci/build-image.sh Dockerfile.production systemaops-api:scan
       - name: Scan images
         run: |
           mkdir -p test-artifacts/supply-chain/trivy
-          for image in gnucobol-ocesql:scan maven-offline-springboot:scan systemaops-api:scan; do
+          for image in gnucobol-ocesql:scan ocesql-pg:scan maven-offline-springboot:scan systemaops-api:scan; do
             name="${image%%:*}"
             docker run --rm \
               -v /var/run/docker.sock:/var/run/docker.sock:ro \
@@ -204,7 +242,7 @@ jobs:
           done
       - name: Upload scan reports
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: supply-chain-image-scan
           path: test-artifacts/supply-chain/trivy/**

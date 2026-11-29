@@ -36,6 +36,7 @@ from engine.candidate.adapter import (
     CandidateAdapter,
     CandidateExecutionResult,
     CandidateManifest,
+    CompilationResult,
 )
 from engine.candidate.docker_java_adapter import (
     DockerJavaCandidateAdapter,
@@ -90,6 +91,7 @@ from engine.verification.business_invariants import (
     build_report,
 )
 from engine.contracts.models import FailurePolicy
+from engine.transformation.source_format import comment_free_lines
 from engine.workload import WorkloadArtifact, WorkloadDefinition
 
 #: Generated files are compared under this policy: a file that only one
@@ -120,6 +122,40 @@ class PipelineConfig:
     # COBOL PROGRAM-ID the candidate enters.  When set, the oracle runs that
     # program (or refuses) instead of selecting an entry on its own.
     oracle_entry_program: str | None = None
+    # Knowledge-graph lineage (``graph_id``, ``traceability_overlay_id``) as sorted string pairs, recorded in the
+    # sealed evidence manifest.  Empty when the run is not traced to a discovery graph.
+    graph_traceability: tuple[tuple[str, str], ...] = ()
+    # Layer 4 (acceptance criterion 10): ``profile_id`` of the discovery ``DialectProfile`` the COBOL source was
+    # read under, recorded beside the oracle identity in the sealed evidence manifest.  Empty when the caller did
+    # not tie the run to a profile.  Advisory record only: it never selects a standard or a format flag.
+    oracle_profile_id: str = ""
+    # Layer 4: ``(file, profile_id)`` pairs of the discovery ``DialectProfile`` of every COBOL source file of the run
+    # (plain data computed in api/ from the discovery report), recorded in the sealed evidence manifest.  Empty
+    # when the caller did not tie the run to profiles.  When ``oracle_profile_id`` is empty and the run has exactly
+    # one pair, that pair's id is also the ``OracleIdentity.profile_id``; with several files only the pairs are
+    # recorded (no single id describes the run).  Advisory: never selects a standard or a format flag.
+    dialect_profiles: tuple[tuple[str, str], ...] = ()
+    # Layer 5: ``semantic_id`` / ``facts_digest`` / ``graph_id`` / ``profiles_digest`` of the semantic-facts document
+    # the run was read under (computed in api/ from the source; ``engine.semantic_facts.build``), recorded in the sealed
+    # evidence manifest.  Empty when none was computed.  Advisory lineage: it never changes generation or a verdict.
+    semantic_facts: tuple[tuple[str, str], ...] = ()
+    # Layer 6: ``ir_id`` / ``semantic_id`` of the Application IR projected from ``semantic_facts`` (computed in api/),
+    # recorded in the sealed manifest.  Empty when none was computed.  Advisory lineage, like ``semantic_facts``.
+    application_ir: tuple[tuple[str, str], ...] = ()
+    # Layer 7: the capability record of the modernization analysis the run rests on (``ModernizationReport.capability_record``),
+    # recorded in the sealed manifest.  Empty when none was computed.  Advisory lineage: it never changes a verdict.
+    capability_analysis: tuple[tuple[str, str], ...] = ()
+    # Layer 8: the transformation-plan record (``ModernizationReport.plan_record``) bound to the capability record, recorded in the
+    # sealed manifest.  Empty when none was computed.  Advisory lineage: it never changes a verdict.
+    transformation_plan: tuple[tuple[str, str], ...] = ()
+    # Layer 9: the Java generation record (``ModernizationReport.generation_record``) bound to the plan record, recorded in the sealed
+    # manifest.  Empty when none was computed.  Advisory lineage: it never changes a verdict.
+    java_generation: tuple[tuple[str, str], ...] = ()
+
+
+def _sole_profile_id(pairs: tuple[tuple[str, str], ...]) -> str:
+    """The profile id when the run has exactly one profiled file, else ``""`` (several files: no single id)."""
+    return pairs[0][1] if len(pairs) == 1 else ""
 
 
 @dataclass
@@ -674,8 +710,10 @@ class VerticalSlicePipeline:
             identities[inp.container_path] = ContentHash.from_bytes(source.read_bytes())
         return identities
 
-    #: Directories excluded from the candidate source-tree mutation hash
-    #: (build outputs written during compile are not source).
+    #: Top-level directories excluded from the candidate source-tree mutation hash
+    #: (build outputs written during compile are not source).  Only the *top level*
+    #: is excluded: a nested ``src/out/`` or ``src/build/`` holds source, and a
+    #: rewrite there during build or execution must still be detected (Layer 10).
     _SOURCE_TREE_EXCLUDED_DIRS = frozenset({
         "target", "build", "out", ".git", "__pycache__", "node_modules",
     })
@@ -710,7 +748,7 @@ class VerticalSlicePipeline:
                 if not f.is_file():
                     continue
                 rel = f.relative_to(candidate_path)
-                if any(part in self._SOURCE_TREE_EXCLUDED_DIRS for part in rel.parts):
+                if len(rel.parts) > 1 and rel.parts[0] in self._SOURCE_TREE_EXCLUDED_DIRS:
                     continue
                 hasher.update(str(rel).encode())
                 hasher.update(f.read_bytes())
@@ -897,11 +935,8 @@ class VerticalSlicePipeline:
             files = []
         texts = []
         for f in files:
-            lines = f.read_bytes().decode("latin-1").splitlines()
-            texts.append("\n".join(
-                "" if len(line) > 6 and line[6] in "*/" else line.split("*>", 1)[0]
-                for line in lines
-            ))
+            text = f.read_bytes().decode("latin-1")
+            texts.append("\n".join(comment_free_lines(text, keep_line_numbers=True)))
         return texts
 
     def _unobserved_effect_evidence(
@@ -1002,10 +1037,19 @@ class VerticalSlicePipeline:
 
         if progress is not None:
             progress("BUILDING")
-        compilation = self._candidate_adapter.compile(
-            candidate_path=self._config.java_candidate_path,
-            manifest=self._build_candidate_manifest(source_identity.source_hash),
-        )
+        # Layer 10: when generation recorded the project it produced, build only that project (a different tree is not validated
+        # as that generation: an unverifiable candidate, UNAVAILABLE, never a comparison).
+        from engine.modernization.generation_record import generation_binding_problem
+
+        binding_problem = generation_binding_problem(self._config.java_generation, self._config.java_candidate_path)
+        if binding_problem:
+            compilation = CompilationResult(success=False, class_files={}, compilation_errors=(binding_problem,),
+                                            infrastructure_error=True)
+        else:
+            compilation = self._candidate_adapter.compile(
+                candidate_path=self._config.java_candidate_path,
+                manifest=self._build_candidate_manifest(source_identity.source_hash),
+            )
 
         if compilation.success:
             with tempfile.TemporaryDirectory() as tmpdir:
@@ -1043,6 +1087,12 @@ class VerticalSlicePipeline:
             )
 
         candidate_source_after = self._candidate_source_tree_hash()
+        # Layer 10: content-address the jar this build produced (the bytes the execution was staged from) and the tree it was built
+        # from; recorded in the sealed manifest only for a build that succeeded.
+        from engine.candidate.build_record import build_record
+
+        build_artifact = (build_record(compilation.class_files, self._config.java_candidate_path)
+                          if compilation.success else ())
         candidate_evidence = candidate_result.to_execution_evidence()
 
         # Bind both executions to the declared workload. Candidate evidence
@@ -1117,18 +1167,45 @@ class VerticalSlicePipeline:
             input_files=input_file_hashes,
         )
 
+        # Layer 4 (acceptance criterion 10): what this execution's cobc actually
+        # used (observed ``std`` and format flag) plus the discovery profile the
+        # source was read under, recorded beside the oracle identity in the sealed
+        # manifest.  Advisory record only — none of it changes the invocation.
+        # Values the adapter could not observe (no compile attempted) stay None
+        # and are simply not recorded, never guessed.
+        oracle_identity = replace(
+            self._oracle_adapter.get_identity(),
+            **{
+                key: value
+                for key, value in (
+                    ("std", oracle_result.std),
+                    ("format_flag", oracle_result.format_flag),
+                    ("profile_id", self._config.oracle_profile_id or _sole_profile_id(self._config.dialect_profiles) or None),
+                )
+                if value is not None
+            },
+        )
+
         manifest = EvidenceManifest(
             manifest_version="1.0",
             run_id=run_id,
             workload_id=workload_id,
             source_identity=source_identity,
             candidate_identity=candidate_identity,
-            oracle_identity=self._oracle_adapter.get_identity(),
+            oracle_identity=oracle_identity,
             environment_identities=environment_identities,
             controlled_input=controlled_input_identity,
             execution_evidence=(oracle_evidence, candidate_evidence),
             artifact_evidence=artifact_evidence,
             comparison_evidence=comparison_evidence,
+            graph_traceability=tuple(sorted(self._config.graph_traceability)),
+            dialect_profiles=tuple(sorted(self._config.dialect_profiles)),
+            semantic_facts=tuple(sorted(self._config.semantic_facts)),
+            application_ir=tuple(sorted(self._config.application_ir)),
+            capability_analysis=tuple(sorted(self._config.capability_analysis)),
+            transformation_plan=tuple(sorted(self._config.transformation_plan)),
+            java_generation=tuple(sorted(self._config.java_generation)),
+            build_artifact=tuple(sorted(build_artifact)),
         )
 
         # Trust-boundary admission: validate evidence integrity before derivation
@@ -1147,7 +1224,7 @@ class VerticalSlicePipeline:
             run_id=run_id,
             workload_id=workload_id,
             source_identity=source_identity,
-            oracle_identity=self._oracle_adapter.get_identity(),
+            oracle_identity=oracle_identity,
             candidate_identity=candidate_identity,
             oracle_evidence=oracle_evidence,
             candidate_evidence=candidate_evidence,
@@ -1166,7 +1243,14 @@ class VerticalSlicePipeline:
     def _run_legacy(
         self, run_id: RunId, oracle_result: object, candidate_result: object,
     ) -> tuple[tuple[ArtifactEvidence, ...], tuple[ComparisonEvidence, ...]]:
-        """Legacy hardcoded path for backward compatibility."""
+        """Fixed STDOUT/STDERR/exit-status comparison used when no workload is declared.
+
+        Reachable only when ``PipelineConfig.workload`` is ``None``: the
+        control-plane API always declares one (``api/service.py``), so this
+        mode serves the engine-level tests and verification scripts (15 test
+        files build a ``PipelineConfig`` without a workload). It is kept for
+        them, not as a product path.
+        """
         from engine.comparators.framework import (
             ExitStatusComparator,
             FixedRecordComparator,

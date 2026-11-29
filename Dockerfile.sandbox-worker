@@ -1,0 +1,38 @@
+# SystemaOps sandbox worker -- the only container that holds Docker daemon access.
+#
+# It carries the pinned static Docker CLI and engine/sandbox/ (stdlib only,
+# no pip packages), listens on the internal sandbox-calls network and runs
+# only requests that engine/sandbox/policy.py allows.  See
+# docs/decisions/ADR-0015_SANDBOX_WORKER.md and docs/security/SANDBOX_WORKER_THREAT_MODEL.md.
+#
+# Same base digest and CLI pin as Dockerfile.production (keep them in step).
+FROM python:3.11-slim-bookworm@sha256:a83ba18aef0f865b1a4a611c2cf460fe446f2795673bbb9fe43be570439e3b39
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+
+ARG DOCKER_CLI_VERSION=27.3.1
+ARG DOCKER_CLI_SHA256=9b4f6fe406e50f9085ee474c451e2bb5adb119a03591f467922d3b4e2ddf31d3
+RUN apt-get update -qq && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/* && \
+    curl -fsSL "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_CLI_VERSION}.tgz" \
+      -o /tmp/docker.tgz && \
+    echo "${DOCKER_CLI_SHA256}  /tmp/docker.tgz" | sha256sum -c - && \
+    tar -xzf /tmp/docker.tgz -C /tmp docker/docker && \
+    install -m 0755 /tmp/docker/docker /usr/local/bin/docker && \
+    rm -rf /tmp/docker /tmp/docker.tgz && \
+    apt-get purge -y curl && apt-get autoremove -y && \
+    pip uninstall -y --no-cache-dir setuptools wheel && \
+    groupadd --gid 10002 sandboxworker && \
+    useradd --uid 10002 --gid 10002 --no-create-home --shell /usr/sbin/nologin sandboxworker
+
+WORKDIR /app
+# Only the worker package: engine/__init__.py is the one-line package marker.
+COPY engine/__init__.py /app/engine/__init__.py
+COPY engine/sandbox/ /app/engine/sandbox/
+
+USER 10001:10001
+EXPOSE 8765
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=4).status == 200 else 1)"]
+CMD ["python", "-m", "engine.sandbox.worker"]

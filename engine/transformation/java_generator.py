@@ -48,6 +48,7 @@ class JavaGenerator(JavaSourceRenderer):
     """
 
     strip_if_condition_parens = True
+    render_throw = True
 
 
     def generate_from_java(self, application: JavaApplication) -> list[GeneratedFile]:
@@ -156,6 +157,10 @@ class JavaGenerator(JavaSourceRenderer):
         )
         return self.generate_from_java(application)
 
+    def class_name_for(self, program_id: str) -> str:
+        """The Java class a program id is generated as (the one program-id to class-name rule)."""
+        return self._to_java_class_name(program_id)
+
     def _to_java_class_name(self, cobol_name: str) -> str:
         return cobol_name.replace("-", "_").replace(" ", "_").title()
 
@@ -177,6 +182,15 @@ class JavaGenerator(JavaSourceRenderer):
         uses_file_write = False
         uses_cobol_file_io_stmt = False
         uses_cobol_stdin_stmt = False
+        uses_cobol_inspect_stmt = False
+        uses_cobol_sql_stmt = False
+        uses_cobol_sort_stmt = False
+        uses_cobol_flow_stmt = False
+        uses_cobol_packed_stmt = False
+        uses_cobol_ref_stmt = False
+        # Field initialisers (the edited zero of a numeric-edited item) call
+        # CobolEdit too, so the declarations count as well as the statements.
+        uses_cobol_edit = "CobolEdit." in declarations
 
         for method in java_class.methods:
             method_stmts: list[str] = []
@@ -190,6 +204,20 @@ class JavaGenerator(JavaSourceRenderer):
                         uses_cobol_file_io_stmt = True
                     if "CobolStdin." in stmt_str:
                         uses_cobol_stdin_stmt = True
+                    if "CobolInspect." in stmt_str:
+                        uses_cobol_inspect_stmt = True
+                    if "CobolSql." in stmt_str:
+                        uses_cobol_sql_stmt = True
+                    if "CobolSort." in stmt_str:
+                        uses_cobol_sort_stmt = True
+                    if "CobolFlow." in stmt_str:
+                        uses_cobol_flow_stmt = True
+                    if "CobolPacked." in stmt_str:
+                        uses_cobol_packed_stmt = True
+                    if "CobolRef." in stmt_str:
+                        uses_cobol_ref_stmt = True
+                    if "CobolEdit." in stmt_str:
+                        uses_cobol_edit = True
 
             if method.name == "main":
                 main_body = "".join(f"        {s}\n" for s in method_stmts)
@@ -211,7 +239,8 @@ class JavaGenerator(JavaSourceRenderer):
         file_write_helper = ""
         file_write_imports = ""
         support_code = ""
-        uses_cobol_file_io = uses_file_write or uses_cobol_file_io_stmt
+        # CobolSort reads and writes its files through CobolFileIo, so a SORT needs it too
+        uses_cobol_file_io = uses_file_write or uses_cobol_file_io_stmt or uses_cobol_sort_stmt
         if uses_cobol_file_io:
             from engine.transformation.file_io_support_template import COBOL_FILE_IO_JAVA
             support_code = "\n" + COBOL_FILE_IO_JAVA + "\n"
@@ -221,6 +250,29 @@ class JavaGenerator(JavaSourceRenderer):
             # CobolFileIo) so the output always compiles standalone.
             from engine.transformation.stdin_support_template import COBOL_STDIN_JAVA
             support_code += "\n" + COBOL_STDIN_JAVA + "\n"
+        if uses_cobol_inspect_stmt:
+            from engine.transformation.inspect_support_template import COBOL_INSPECT_JAVA
+            support_code += "\n" + COBOL_INSPECT_JAVA + "\n"
+        if uses_cobol_sql_stmt:
+            from engine.transformation.sql_support_template import COBOL_SQL_JAVA
+            support_code += "\n" + COBOL_SQL_JAVA + "\n"
+        if uses_cobol_sort_stmt:
+            from engine.transformation.sort_support_template import COBOL_SORT_JAVA
+            support_code += "\n" + COBOL_SORT_JAVA + "\n"
+        if uses_cobol_ref_stmt:
+            from engine.transformation.ref_support_template import COBOL_REF_JAVA
+            support_code += "\n" + COBOL_REF_JAVA + "\n"
+        if uses_cobol_packed_stmt:
+            from engine.transformation.packed_support_template import COBOL_PACKED_JAVA
+            support_code += "\n" + COBOL_PACKED_JAVA + "\n"
+        if uses_cobol_flow_stmt:
+            from engine.transformation.flow_support_template import COBOL_FLOW_JAVA
+            support_code += "\n" + COBOL_FLOW_JAVA + "\n"
+        if uses_cobol_edit:
+            # Numeric-edited MOVE (and the edited zero initialiser) call the
+            # shared CobolEdit helper; emit it next to the program class.
+            from engine.transformation.edit_support_template import COBOL_EDIT_JAVA
+            support_code += "\n" + COBOL_EDIT_JAVA + "\n"
         if uses_file_write:
             file_write_imports = (
                 "import java.io.FileWriter;\n"

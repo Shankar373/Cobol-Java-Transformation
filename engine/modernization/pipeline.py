@@ -28,17 +28,25 @@ This module reuses ALL existing components:
 
 from __future__ import annotations
 
+import json
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from engine.jcl.assembly import JOB_RUNNER_RUNTIMES, JobAssembly, assemble_job_runners, has_jcl_members
+from engine.modernization.capability_record import build_record as build_capability_record
+from engine.modernization.generation_record import build_record as build_generation_record
+from engine.modernization.plan_record import build_record as build_plan_record
 from engine.modernization.capability_analyzer import CapabilityAnalyzer, CapabilityReport
 from engine.modernization.transformation_plan import (
     TransformationPlan,
     TransformationPlanGenerator,
 )
+from engine.transformation.entrypoint import normalise
 from engine.transformation.application_discovery import ApplicationDiscovery
 from engine.transformation.application_generator import ApplicationGenerator
+from engine.transformation.generation_authority import runtime_class_name
+from engine.transformation.java_generator import JavaGenerator
 from engine.transformation.ir import CobolApplication
 from engine.transformation.producer import fail_closed_symbols
 from engine.transformation.runtime_adapters import (
@@ -71,6 +79,16 @@ class ModernizationConfig:
     build_tool: str = "maven"
     packaging: str = "jar"
     execution_mode: str = "batch"
+    # Layer 3 traceability: path to the discovery ``dependency-graph.json`` this run is derived from.  When set,
+    # every generated class is recorded ``generated-from`` a node of that graph (fail closed) and the overlay is
+    # written to ``<output_dir>/traceability-overlay.json`` (and to ``knowledge_graph_store``, a KGStore path, if set).
+    knowledge_graph_path: str = ""
+    knowledge_graph_store: str = ""
+    # Layer 4 library order: ``(PROGRAM-ID, (order, ...))`` pairs, each order a tuple of library dataset/directory
+    # names, derived by discovery from JCLLIB/SYSLIB/-I facts (plain data computed in api/; the engine never
+    # imports discovery for it).  Each program resolves its same-named copybooks with ITS orders; empty keeps the
+    # ambiguity error.
+    library_orders: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = ()
 
     def __post_init__(self) -> None:
         # Fail-closed validation (raises ValueError naming field+value+set).
@@ -124,6 +142,9 @@ class ModernizationReport:
     # Assembly: the runtime-target project directory and entry point
     generated_project_dir: str = ""
     generated_entrypoint: str = ""
+    # JCL jobs found in the source tree, one record per job (roadmap unit 39): the runner class written into the
+    # project, or the refusals that kept a job from getting one
+    jcl_jobs: tuple[JobAssembly, ...] = ()
     # Runtime target this report was produced for (evidence identity).
     target_runtime: str = "spring_boot"
 
@@ -131,8 +152,32 @@ class ModernizationReport:
     limitations: tuple[str, ...] = ()
     recommendations: tuple[str, ...] = ()
 
+    # Knowledge-graph traceability (empty when the run has no discovery graph): the discovery graph id, the
+    # generated-from overlay id, the program set the graph gives for the entry point and the per-class record.
+    knowledge_graph_id: str = ""
+    traceability_overlay_id: str = ""
+    graph_program_set: tuple[str, ...] = ()
+    traceability: dict | None = None
+    #: ``(key, value)`` pairs for ``PipelineConfig.graph_traceability`` / the sealed evidence manifest.
+    graph_traceability: tuple[tuple[str, str], ...] = ()
+    #: Layer 7: the IR-keyed capability record (``capability_record.build_record``) for ``PipelineConfig.capability_analysis`` / the
+    #: sealed evidence manifest.  ``()`` when the analysis had no IR.
+    capability_record: tuple[tuple[str, str], ...] = ()
+    #: Layer 8: the transformation-plan record (``plan_record.build_record``), bound to ``capability_record``; ``()`` without one.
+    plan_record: tuple[tuple[str, str], ...] = ()
+    #: Layer 9: the Java generation record (``generation_record.build_record``), bound to ``plan_record``; ``()`` unless generation
+    #: and assembly succeeded.
+    generation_record: tuple[tuple[str, str], ...] = ()
+
     def to_dict(self) -> dict:
+        graph_section = {"knowledge_graph": {
+            "graph_id": self.knowledge_graph_id,
+            "traceability_overlay_id": self.traceability_overlay_id,
+            "program_set": list(self.graph_program_set),
+            "traceability": self.traceability or {},
+        }} if self.knowledge_graph_id else {}
         return {
+            **graph_section,
             "application_id": self.application_id,
             "source_dir": self.source_dir,
             "output_dir": self.output_dir,
@@ -144,6 +189,9 @@ class ModernizationReport:
                 "dependency_edges": self.dependency_edges,
             },
             "capability": self.capability_report.to_dict() if self.capability_report else {},
+            "capability_record": dict(self.capability_record),
+            "plan_record": dict(self.plan_record),
+            "generation_record": dict(self.generation_record),
             "plan": self.transformation_plan.to_dict() if self.transformation_plan else {},
             "transformation": {
                 "success": self.generation_success,
@@ -154,6 +202,7 @@ class ModernizationReport:
                 "target_runtime": self.target_runtime,
                 "project_dir": self.generated_project_dir,
                 "entrypoint": self.generated_entrypoint,
+                "jcl_jobs": [job.to_dict() for job in self.jcl_jobs],
             },
             "limitations": list(self.limitations),
             "recommendations": list(self.recommendations),
@@ -234,6 +283,12 @@ class UniversalModernizationPipeline:
         )
         self._plan_generator = TransformationPlanGenerator()
 
+    def _order_kwargs(self) -> dict:
+        """``orders=`` for discovery/generation: per-program library orders, passed only when the run has any
+        (so a run without them calls both stages exactly as before)."""
+        orders = self._config.library_orders
+        return {"orders": {program: program_orders for program, program_orders in orders}} if orders else {}
+
     def execute(self, progress=None) -> ModernizationReport:
         """Execute the complete modernization flow (phases 1-5)."""
         source_path = Path(self._config.source_dir)
@@ -263,6 +318,7 @@ class UniversalModernizationPipeline:
             application = self._discovery.discover(
                 source_path,
                 application_id=self._config.application_id or source_path.name,
+                **self._order_kwargs(),
             )
             report = self._fill_discovery(report, application)
         except Exception as e:
@@ -284,8 +340,11 @@ class UniversalModernizationPipeline:
             progress("ANALYZING")
         # source_root keeps the copybook scan transitive over the same
         # search directories generation uses.
+        from engine.application_ir.consume import canonical_application, ir_for_application
+
+        application_ir = ir_for_application(application, source_path, self._order_kwargs().get("orders", ()))
         capability_report = self._capability_analyzer.analyze(
-            application, source_root=source_path
+            application, source_root=source_path, ir=application_ir
         )
         report.capability_report = capability_report
         report.overall_capability = capability_report.overall_level.value
@@ -296,12 +355,15 @@ class UniversalModernizationPipeline:
         if progress:
             progress("PLANNING")
         plan = self._plan_generator.generate(
-            application,
+            canonical_application(application, application_ir, source_path),
             capability_report,
             self._config.entrypoint,
             assembly_output_type=plan_output_type_for(self._config.target_runtime),
         )
         report.transformation_plan = plan
+        report.capability_record = build_capability_record(
+            self._config.application_id, capability_report, plan, application_ir, source_path)
+        report.plan_record = build_plan_record(self._config.application_id, plan, report.capability_record, source_path)
         report.transformable_count = plan.transformable_programs
         report.skipped_count = plan.skipped_programs
         if progress:
@@ -317,6 +379,7 @@ class UniversalModernizationPipeline:
             for c in plan.components
             if c.component_type == "PROGRAM"
             and c.action.name == "SKIP"
+            and not c.blocked_by       # a caller blocked by a skipped callee is named by the callee's own reason
         )
         # A CALL the plan cannot dispatch (unresolved or dynamic target)
         # blocks generation too: the caller's Java would otherwise build and
@@ -390,6 +453,16 @@ class UniversalModernizationPipeline:
             )
             return report
 
+        if not plan.entrypoint_resolved:
+            # The generator would refuse the same application (G-15); refuse it here, at
+            # planning, so no oracle request is built from an entry nobody established.
+            report.generation_errors = (plan.oracle.entry_diagnostic,)
+            report.limitations = (
+                "Transformation blocked: the application entrypoint is not established",
+                plan.oracle.entry_diagnostic,
+            )
+            return report
+
         if progress:
             progress("TRANSFORMING")
         try:
@@ -397,10 +470,20 @@ class UniversalModernizationPipeline:
                 application,
                 entrypoint=self._config.entrypoint,
                 source_root=source_path,
+                ir=application_ir,
+                plan=plan,
+                **self._order_kwargs(),
             )
             if not gen_result.success:
                 report.generation_errors = gen_result.errors
                 report.limitations = ("Transformation failed",) + gen_result.errors
+                return report
+            if normalise(gen_result.entrypoint) != normalise(plan.oracle.entry_program):
+                # The oracle would run one program and the Java another: never proceed.
+                message = (f"Entrypoint disagreement: the plan established {plan.oracle.entry_program!r} "
+                           f"but generation selected {gen_result.entrypoint!r}")
+                report.generation_errors = (message,)
+                report.limitations = ("Transformation blocked: planner and generator disagree", message)
                 return report
             if gen_result.java_application is None:
                 report.generation_errors = ("Transformation produced no Java application",)
@@ -421,7 +504,7 @@ class UniversalModernizationPipeline:
         try:
             outcome = adapter.assemble(
                 gen_result.java_application,
-                entry_program=self._config.entrypoint or "",
+                entry_program=plan.oracle.entry_program,  # the plan's established entry, not the raw request (Layer 9)
                 copybook_models=gen_result.copybook_models,
                 output_prefix="pipeline-",
                 runtime=self._config.runtime_config,
@@ -462,13 +545,100 @@ class UniversalModernizationPipeline:
             )
             report.limitations = ("Transformation failed",) + report.generation_errors
             return report
+        graph_notes: tuple[str, ...] = ()
+        if self._config.knowledge_graph_path:
+            traced, graph_notes = self._trace_to_graph(report, Path(outcome.project_dir), gen_result.program_ids)
+            if not traced:
+                return report
+        report.jcl_jobs = self._assemble_job_runners(outcome.project_dir, source_path, gen_result.program_ids)
+        runtime = self._config.target_runtime
+        report.generation_record = build_generation_record(
+            self._config.application_id, plan, report.plan_record,
+            [(program_id, runtime_class_name(runtime, program_id)) for program_id in gen_result.program_ids],
+            runtime_class_name(runtime, plan.oracle.entry_program), runtime, outcome.project_dir)
         if progress:
             progress("ASSEMBLY_COMPLETED")
 
         # Final step: LIMITATIONS AND RECOMMENDATIONS
         report.limitations, report.recommendations = self._derive_limitations(report)
+        if graph_notes:
+            report.limitations = (*report.limitations, *graph_notes)
 
         return report
+
+    def _trace_to_graph(self, report: ModernizationReport, project_dir: Path,
+                        program_ids: tuple[str, ...]) -> tuple[bool, tuple[str, ...]]:
+        """Record generated-from for every generated class against the configured discovery graph.
+
+        Fail closed: a generated class that cannot be tied to a graph node turns the run into a generation failure
+        (acceptance criterion 9), never an untraced success.  Returns ``(traced, notes)``.
+        """
+        # Local import: the engine depends on the enterprise graph only for traced runs.
+        from engine.graph_traceability import (
+            lineage_pairs, load_graph_document, program_closure, trace_generation,
+        )
+        from enterprise.discovery.traceability import TraceabilityOverlay
+
+        def refuse(message: str) -> tuple[bool, tuple[str, ...]]:
+            # An untraceable project is not a candidate: drop it like the fail-closed symbol check does.
+            shutil.rmtree(project_dir, ignore_errors=True)
+            report.generated_project_dir = ""
+            report.generated_entrypoint = ""
+            report.generation_success = False
+            report.generation_errors = (*report.generation_errors, message)
+            report.limitations = ("Traceability failed", message)
+            return False, ()
+
+        try:
+            document = load_graph_document(self._config.knowledge_graph_path)
+            overlay = TraceabilityOverlay(document)
+            trace = trace_generation(overlay, project_dir, source_digest=str(
+                (document.get("header") or {}).get("source_digest", "")), program_ids=program_ids,
+                                    entry_program=self._config.entrypoint)
+        except Exception as exc:  # unreadable graph, parent that does not reproduce its id, bad overlay record
+            return refuse(f"Knowledge-graph traceability failed: {exc}")
+        if trace.untraced:
+            return refuse("Generated classes with no knowledge-graph origin: " + ", ".join(sorted(trace.untraced)))
+        notes: list[str] = []
+        try:
+            closure = program_closure(document, self._config.entrypoint) if self._config.entrypoint else []
+        except KeyError as exc:
+            closure = []
+            notes.append(f"Knowledge graph has no entry program: {exc}")
+        engine_programs = sorted(p.upper() for p in report.discovered_programs)
+        if closure and closure != engine_programs:
+            notes.append("Knowledge-graph program set " + ",".join(closure)
+                         + " differs from the engine's discovered set " + ",".join(engine_programs))
+        report.knowledge_graph_id = overlay.parent_graph_id
+        report.traceability_overlay_id = overlay.overlay_id
+        report.graph_program_set = tuple(closure)
+        report.traceability = trace.as_dict()
+        (Path(self._config.output_dir) / "traceability-overlay.json").write_text(
+            json.dumps(overlay.document(), sort_keys=True, separators=(",", ":")), encoding="utf-8", newline="\n")
+        if self._config.knowledge_graph_store:
+            from enterprise.discovery.kg_store import KGStore
+            with KGStore(self._config.knowledge_graph_store) as store:
+                overlay.store = store
+                overlay.save(application=report.application_id)
+                overlay.store = None
+        report.graph_traceability = lineage_pairs(overlay)
+        return True, tuple(notes)
+
+    def _assemble_job_runners(
+        self, project_dir: Path, source_path: Path, program_ids: tuple[str, ...]
+    ) -> tuple[JobAssembly, ...]:
+        """Write a JCL job runner next to the generated programs (command-line runtimes only)."""
+        if self._config.target_runtime not in JOB_RUNNER_RUNTIMES:
+            return ()
+        namer = JavaGenerator()
+        classes = {
+            program_id.upper(): namer._to_java_class_name(program_id)
+            for program_id in program_ids
+        }
+        try:
+            return assemble_job_runners(source_path, project_dir, classes)
+        except Exception as e:  # a JCL planning failure must not discard the generated programs
+            return (JobAssembly(job="<jcl>", runner_class="", refusals=(f"JCL planning failed: {e}",)),)
 
     def _assemble_spring_boot(
         self,
@@ -567,6 +737,15 @@ class UniversalModernizationPipeline:
                 "produced per workload by the verification pipeline (no "
                 "universal equivalence claim)"
             )
+
+        for job in report.jcl_jobs:
+            if not job.runnable:
+                limitations.append(
+                    f"JCL job {job.job} has no generated runner: " + "; ".join(job.refusals))
+        if self._config.target_runtime not in JOB_RUNNER_RUNTIMES and has_jcl_members(self._config.source_dir):
+            limitations.append(
+                f"target_runtime={self._config.target_runtime}: the JCL job runner is generated only for the "
+                "command-line runtimes (plain_java, quarkus, micronaut, jakarta_ee)")
 
         if not limitations:
             limitations = ("No limitations identified",)

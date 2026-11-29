@@ -104,10 +104,34 @@ class SpringBootGenerator(JavaSourceRenderer):
         # COBOL file operations (detected by "CobolFileIo." references).
         emitted_cobol_file_io = False
         emitted_cobol_stdin = False
+        emitted_cobol_inspect = False
+        emitted_cobol_sql = False
+        emitted_cobol_sort = False
+        emitted_cobol_flow = False
+        emitted_cobol_packed = False
+        emitted_cobol_ref = False
+        emitted_cobol_edit = False
         for service, service_file in zip(application.services, service_files):
-            if emitted_cobol_file_io and emitted_cobol_stdin:
+            if (emitted_cobol_file_io and emitted_cobol_stdin and emitted_cobol_inspect
+                    and emitted_cobol_sql and emitted_cobol_sort and emitted_cobol_flow
+                    and emitted_cobol_packed and emitted_cobol_ref and emitted_cobol_edit):
                 break
-            if not emitted_cobol_file_io and "CobolFileIo." in service_file.source_code:
+            if not emitted_cobol_edit and "CobolEdit." in service_file.source_code:
+                # Numeric-edited MOVE / initialiser references the shared
+                # CobolEdit helper; emit it in the referencing service's package.
+                from engine.transformation.edit_support_template import COBOL_EDIT_JAVA
+                package = service.package
+                path = f"src/main/java/{package.replace('.', '/')}/CobolEdit.java"
+                files.append(GeneratedFile(
+                    filename="CobolEdit.java",
+                    source_code=f"package {package};\n\n{COBOL_EDIT_JAVA}\n",
+                    class_name="CobolEdit",
+                    path=path,
+                ))
+                emitted_cobol_edit = True
+            if not emitted_cobol_file_io and (
+                "CobolFileIo." in service_file.source_code or "CobolSort." in service_file.source_code
+            ):
                 from engine.transformation.file_io_support_template import COBOL_FILE_IO_JAVA
                 package = service.package
                 path = f"src/main/java/{package.replace('.', '/')}/CobolFileIo.java"
@@ -131,6 +155,72 @@ class SpringBootGenerator(JavaSourceRenderer):
                     path=path,
                 ))
                 emitted_cobol_stdin = True
+            if not emitted_cobol_inspect and "CobolInspect." in service_file.source_code:
+                from engine.transformation.inspect_support_template import COBOL_INSPECT_JAVA
+                package = service.package
+                path = f"src/main/java/{package.replace('.', '/')}/CobolInspect.java"
+                files.append(GeneratedFile(
+                    filename="CobolInspect.java",
+                    source_code=f"package {package};\n\n{COBOL_INSPECT_JAVA}\n",
+                    class_name="CobolInspect",
+                    path=path,
+                ))
+                emitted_cobol_inspect = True
+            if not emitted_cobol_sql and "CobolSql." in service_file.source_code:
+                from engine.transformation.sql_support_template import COBOL_SQL_JAVA
+                package = service.package
+                path = f"src/main/java/{package.replace('.', '/')}/CobolSql.java"
+                files.append(GeneratedFile(
+                    filename="CobolSql.java",
+                    source_code=f"package {package};\n\n{COBOL_SQL_JAVA}\n",
+                    class_name="CobolSql",
+                    path=path,
+                ))
+                emitted_cobol_sql = True
+            if not emitted_cobol_sort and "CobolSort." in service_file.source_code:
+                from engine.transformation.sort_support_template import COBOL_SORT_JAVA
+                package = service.package
+                path = f"src/main/java/{package.replace('.', '/')}/CobolSort.java"
+                files.append(GeneratedFile(
+                    filename="CobolSort.java",
+                    source_code=f"package {package};\n\n{COBOL_SORT_JAVA}\n",
+                    class_name="CobolSort",
+                    path=path,
+                ))
+                emitted_cobol_sort = True
+            if not emitted_cobol_flow and "CobolFlow." in service_file.source_code:
+                from engine.transformation.flow_support_template import COBOL_FLOW_JAVA
+                package = service.package
+                path = f"src/main/java/{package.replace('.', '/')}/CobolFlow.java"
+                files.append(GeneratedFile(
+                    filename="CobolFlow.java",
+                    source_code=f"package {package};\n\n{COBOL_FLOW_JAVA}\n",
+                    class_name="CobolFlow",
+                    path=path,
+                ))
+                emitted_cobol_flow = True
+            if not emitted_cobol_packed and "CobolPacked." in service_file.source_code:
+                from engine.transformation.packed_support_template import COBOL_PACKED_JAVA
+                package = service.package
+                path = f"src/main/java/{package.replace('.', '/')}/CobolPacked.java"
+                files.append(GeneratedFile(
+                    filename="CobolPacked.java",
+                    source_code=f"package {package};\n\n{COBOL_PACKED_JAVA}\n",
+                    class_name="CobolPacked",
+                    path=path,
+                ))
+                emitted_cobol_packed = True
+            if not emitted_cobol_ref and "CobolRef." in service_file.source_code:
+                from engine.transformation.ref_support_template import COBOL_REF_JAVA
+                package = service.package
+                path = f"src/main/java/{package.replace('.', '/')}/CobolRef.java"
+                files.append(GeneratedFile(
+                    filename="CobolRef.java",
+                    source_code=f"package {package};\n\n{COBOL_REF_JAVA}\n",
+                    class_name="CobolRef",
+                    path=path,
+                ))
+                emitted_cobol_ref = True
 
         # Shared copybook models are emitted by the single model loop below
         # (after the adapter implementations): a second loop here appended

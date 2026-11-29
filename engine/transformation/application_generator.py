@@ -18,20 +18,26 @@ claims are made exclusively by the validation pipeline (see engine/pipeline).
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from engine.transformation.cobol_to_java_mapping import (
     map_cobol_programs_to_application,
 )
+from engine.transformation.copybook_resolver import LibraryOrders
 from engine.transformation.copybook_model import (
     generate_copybook_model_sources,
     prepare_application_copybooks,
 )
+from engine.transformation.entrypoint import resolve_entrypoint
+from engine.transformation.generation_authority import preflight, verify_output
 from engine.transformation.ir import CobolApplication
 from engine.transformation.java_generator import GeneratedFile, JavaGenerator
 from engine.transformation.java_ir import JavaApplication, JavaClass
+
+if TYPE_CHECKING:
+    from engine.application_ir.model import ApplicationIR
 
 
 @dataclass(frozen=True)
@@ -59,15 +65,6 @@ class ApplicationGenerationResult:
     copybook_diagnostics: tuple[str, ...] = ()
 
 
-def _normalise(name: str) -> str:
-    """Normalise a program-id / class name for comparison.
-
-    Case-, dash-, underscore- and whitespace-insensitive ("ALPHA-1",
-    "Alpha_1" and "alpha1" all compare equal).
-    """
-    return re.sub(r"[-_\s]+", "", name or "").upper()
-
-
 class ApplicationGenerator:
     """Discover-driven, per-program transformation + application assembly."""
 
@@ -79,18 +76,39 @@ class ApplicationGenerator:
         application: CobolApplication,
         entrypoint: str = "",
         source_root: str | Path | None = None,
+        orders: LibraryOrders = (),
+        ir: "ApplicationIR | None" = None,
+        plan: Any = None,
     ) -> ApplicationGenerationResult:
         """Transform all discovered programs and assemble one Java application.
+
+        ``ir`` is the canonical Application IR of the same sources (Layer 6): the application-level inputs below (call edges
+        for entry selection, COPY references, entry points) are taken through it.  They are value-identical to discovery's
+        when the IR agrees; if it does not, generation is refused rather than run from an application whose canonical form
+        disagrees.  The statement-generation authority is unchanged: programs are still mapped from the parser IR
+        (``unit.program``).  Without ``ir`` behaviour is exactly as before.
+
+        ``plan`` is the Layer 8 ``TransformationPlan`` (Layer 9): when given it is the authority over what may be emitted
+        (``engine.transformation.generation_authority``).  Before any Java is produced the plan must be about this application, free
+        of evidence conflicts, complete, approve every program, CALL and copybook (a blocked dependency refuses its callers) and
+        establish a transformable entry agreeing with ``entrypoint``; afterwards the emitted program classes must be exactly the
+        approved programs, program-id to class identity preserved, with the plan's entry as the entry class.  Any disagreement is
+        a refusal, never a partial application.  Without ``plan`` behaviour is exactly as before.
 
         Args:
             application: the DISCOVERED application structure (program units,
                 copybooks, dependency edges) from ApplicationDiscovery.
             entrypoint: requested entrypoint (a COBOL program-id or generated
-                class name). Deterministic fallback: the first discovered
-                program's class.
+                class name). Must match exactly; with none requested the
+                entrypoint is derived only when the call graph proves a single
+                root, otherwise generation is refused.
             source_root: ingested source tree for COPYBOOK resolution
                 (unit source paths are discovery-relative). When omitted,
                 resolution falls back to the current working directory.
+            orders: library concatenations that decide same-named copybooks:
+                one list for every program, or ``PROGRAM-ID -> orders`` so
+                each program resolves with its own JCLLIB/SYSLIB/-I orders.
+                Empty/undecided keeps the ambiguity error.
 
         Returns:
             ApplicationGenerationResult with one generated class per program
@@ -103,10 +121,32 @@ class ApplicationGenerator:
         deterministically with explicit diagnostics — never silently
         skipped. COBOL sources are only read, never concatenated.
         """
+        if ir is not None:
+            from engine.application_ir.consume import canonicalize
+
+            canonical = canonicalize(application, ir, source_root)
+            if canonical.divergences:
+                return ApplicationGenerationResult(
+                    success=False,
+                    program_ids=tuple(u.program_id for u in application.programs),
+                    errors=("Application IR disagrees with discovery on " + "; ".join(canonical.divergences)
+                            + ": generation refused",),
+                )
+            application = canonical.application
+
+        if plan is not None:
+            refusals = preflight(plan, application.application_id, [u.program_id for u in application.programs], entrypoint)
+            if refusals:
+                return ApplicationGenerationResult(
+                    success=False,
+                    program_ids=tuple(u.program_id for u in application.programs),
+                    errors=tuple("Transformation plan refuses generation: " + line for line in refusals),
+                )
+
         # 0. Materialize copybooks into program IR (no-op when the
         #    application references no copybooks).
         preparation = prepare_application_copybooks(
-            application, source_root=source_root
+            application, source_root=source_root, orders=orders
         )
         if preparation.has_errors:
             return ApplicationGenerationResult(
@@ -163,9 +203,34 @@ class ApplicationGenerator:
             )
 
         model_names = {plan.class_name for plan in preparation.plans}
-        resolved_entry = self._resolve_entrypoint(
-            files, entrypoint, exclude=model_names
+        resolved_entry, entry_error = self._select_entrypoint(
+            files,
+            entrypoint,
+            exclude=model_names,
+            program_ids=tuple(p.program_id for p in programs),
+            call_edges=tuple(
+                (e.source, e.target)
+                for e in application.edges
+                if e.edge_type == "CALL"
+            ),
         )
+        if entry_error:
+            return ApplicationGenerationResult(
+                success=False,
+                program_ids=tuple(p.program_id for p in programs),
+                errors=(entry_error,),
+            )
+
+        if plan is not None:
+            program_classes = [f.class_name for f in files if f.class_name != "ServiceRegistry" and f.class_name not in model_names]
+            refusals = verify_output(plan, program_classes, [p.program_id for p in programs], resolved_entry,
+                                     self._generator.class_name_for)
+            if refusals:
+                return ApplicationGenerationResult(
+                    success=False,
+                    program_ids=tuple(p.program_id for p in programs),
+                    errors=tuple("Generated output departs from the transformation plan: " + line for line in refusals),
+                )
 
         return ApplicationGenerationResult(
             success=True,
@@ -177,36 +242,33 @@ class ApplicationGenerator:
         )
 
     @staticmethod
-    def _resolve_entrypoint(
+    def _select_entrypoint(
         files: tuple[GeneratedFile, ...],
         requested: str,
         exclude: set[str] | frozenset[str] = frozenset(),
-    ) -> str:
-        """Resolve the application entrypoint class deterministically.
+        program_ids: tuple[str, ...] = (),
+        call_edges: tuple[tuple[str, str], ...] = (),
+    ) -> tuple[str, str]:
+        """Select the entrypoint class, or return ``("", reason)``.
 
-        Only actual COBOL program units may be entrypoints. Excluded names
-        (assembly helpers like ``ServiceRegistry`` and M7 shared copybook
-        ``*Record`` model classes) are never selected, even when explicitly
-        requested.
+        Never guesses: not from file order, class order or name order.
+
+        * A requested entrypoint must match exactly one generated program
+          class (compared with ``_normalise``); no match, or several, is an
+          error naming the candidates.
+        * With none requested, the entrypoint is the only program class, or
+          the only program that no other program CALLs (the discovery
+          graph proves the root).  Several roots, or none, is an ambiguity
+          error naming them.
+        * Assembly helpers (``ServiceRegistry``) and copybook model
+          classes (``exclude``) are never entrypoints, even when requested.
         """
-        candidates = [f.class_name for f in files]
         program_classes = [
-            name
-            for name in candidates
-            if name != "ServiceRegistry" and name not in exclude
-        ] or [name for name in candidates if name not in exclude]
-
-        if not program_classes:
-            return ""
-
-        requested_class = requested.strip() if requested else ""
-        if requested_class:
-            for name in program_classes:
-                if _normalise(name) == _normalise(requested_class):
-                    return name
-
-        # Deterministic fallback: first discovered program's class.
-        return program_classes[0]
+            f.class_name
+            for f in files
+            if f.class_name != "ServiceRegistry" and f.class_name not in exclude
+        ]
+        return resolve_entrypoint(program_classes, requested, call_edges)
 
     @staticmethod
     def write_to_directory(
@@ -236,5 +298,5 @@ class ApplicationGenerator:
             # Belt-and-braces: refuse anything that escapes the output dir.
             if target != resolved_out and resolved_out not in target.parents:
                 continue
-            target.write_text(gen_file.source_code, encoding="utf-8")
+            target.write_text(gen_file.source_code, encoding="utf-8", newline="\n")
         return out
