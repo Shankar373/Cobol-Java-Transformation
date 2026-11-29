@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Sequence
 
-from engine.sandbox import policy, protocol
+from engine.sandbox import custody, policy, protocol
 
 LOG = logging.getLogger("systemaops.sandbox.worker")
 
@@ -49,6 +49,8 @@ class WorkerConfig:
     max_concurrent: int = 8
     queue_wait_seconds: float = 60.0
     max_run_seconds: int = 900
+    #: Worker-only directory for custody copies (G-33). Empty: mounts are refused, never passed through.
+    custody_root: str = ""
 
 
 class NonceCache:
@@ -214,10 +216,15 @@ class Executor:
     def _run(self, decision: policy.Decision, stdin: bytes, timeout: float) -> dict[str, object]:
         limit = int(min(max(timeout, 1), self.cfg.max_run_seconds))
         started = time.monotonic()
+        name = decision.container_name if decision.kind == "run" else None
         try:
-            code, out, err, note = _run_bounded(
-                self.cfg, decision.argv, stdin, limit,
-                decision.container_name if decision.kind == "run" else None)
+            if decision.mounts:
+                code, out, err, note = self._run_in_custody(decision, stdin, limit, name)
+            else:
+                code, out, err, note = _run_bounded(self.cfg, decision.argv, stdin, limit, name)
+        except custody.CustodyError as exc:
+            self._audit("denied", decision.argv, policy.Decision(False, f"custody: {exc}", decision.kind))
+            return _refusal(f"mount source could not be taken into custody: {exc}")
         except OSError as exc:
             return _refusal(f"docker could not be started: {exc.__class__.__name__}")
         if decision.kind == "probe":
@@ -227,6 +234,19 @@ class Executor:
         if note:
             err += f"docker: sandbox run ended: {note}".encode()
         return _result(code, out, err)
+
+    def _run_in_custody(self, decision: policy.Decision, stdin: bytes, limit: int, name: str | None):
+        """Run on worker-owned copies of the mount sources and bring writable results home (G-33)."""
+        cfg = self.cfg
+        if not cfg.custody_root:
+            raise custody.CustodyError("no custody root is configured")
+        taken = custody.Custody(cfg.policy.staging_root, cfg.custody_root)
+        mounts = [custody.Mount(src, dest, mode) for _i, src, dest, mode in decision.mounts]
+        with taken.session(mounts) as specs:
+            argv = list(decision.argv)
+            for (index, *_rest), spec in zip(decision.mounts, specs):
+                argv[index] = spec
+            return _run_bounded(cfg, argv, stdin, limit, name)
 
     @staticmethod
     def _audit(event: str, argv: Sequence[str], decision: policy.Decision, **extra: object) -> None:
@@ -342,6 +362,7 @@ def load_config(env: dict[str, str] | None = None) -> WorkerConfig:
         max_concurrent=int(source.get("SANDBOX_MAX_CONCURRENT", "8")),
         queue_wait_seconds=float(source.get("SANDBOX_QUEUE_WAIT_SECONDS", "60")),
         max_run_seconds=int(source.get("SANDBOX_MAX_RUN_SECONDS", "900")),
+        custody_root=source.get("SANDBOX_CUSTODY_ROOT", "").strip(),
     )
 
 
@@ -354,6 +375,8 @@ def build_server(executor: Executor, host: str, port: int) -> ThreadingHTTPServe
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     cfg = load_config()
+    if cfg.custody_root:
+        custody.sweep(cfg.custody_root)  # nothing can be live at start
     executor = Executor(cfg)
     server = build_server(executor, os.environ.get("SANDBOX_WORKER_BIND", "0.0.0.0"),
                           int(os.environ.get("SANDBOX_WORKER_PORT", "8765")))

@@ -82,6 +82,8 @@ class Decision:
     needs_label_check: bool = False
     #: Image reference the worker must resolve (id form) before running.
     image_to_resolve: str | None = None
+    #: ``(argv index of the -v spec, source, destination, "ro"|"rw")`` for every bind mount of a run.
+    mounts: tuple[tuple[int, str, str, str], ...] = ()
     summary: dict[str, object] = field(default_factory=dict)
 
 
@@ -273,8 +275,11 @@ def _rebuild_run(pairs: list[tuple[str, str | None]], rest: list[str], cfg: Poli
         argv.append("-i")
     if workdirs:
         argv += ["--workdir", workdirs[0]]
+    mount_records = []
     for spec in mounts:
         argv += ["-v", spec]
+        src, dest, *mode = spec.split(":")
+        mount_records.append((len(argv) - 1, src, dest, mode[0] if mode else "rw"))
     for spec in by_flag.get("--tmpfs", []):
         argv += ["--tmpfs", spec]
     for env in by_flag.get("-e", []):
@@ -282,6 +287,7 @@ def _rebuild_run(pairs: list[tuple[str, str | None]], rest: list[str], cfg: Poli
     argv += [image, *command]
     return Decision(True, "ok", "run", tuple(argv), name,
                     image_to_resolve=image if _IMAGE_ID.match(image) else None,
+                    mounts=tuple(mount_records),
                     summary={"image": image, "mounts": len(mounts), "memory": memory,
                              "cpus": cpus, "pids": pids})
 

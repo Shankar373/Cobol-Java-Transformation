@@ -46,7 +46,9 @@ def start(tmp_path, secrets=(SECRET,), **overrides):
         queue_wait_seconds=overrides.pop("queue_wait_seconds", 5.0),
         max_concurrent=overrides.pop("max_concurrent", 4),
         max_run_seconds=overrides.pop("max_run_seconds", 30),
+        custody_root=str(tmp_path / "custody"),
     )
+    (tmp_path / "custody").mkdir(exist_ok=True)
     executor = worker.Executor(cfg)
     server = worker.ThreadingHTTPServer(("127.0.0.1", 0), worker.make_handler(executor, worker.NonceCache()))
     server.daemon_threads = True
@@ -286,16 +288,32 @@ def test_nonce_cache_is_bounded_and_single_use():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX paths and symlinks (the worker runs on Linux)")
-def test_mounts_are_checked_against_the_real_filesystem(tmp_path, fake):
+def test_the_daemon_only_ever_sees_a_custody_copy_and_results_come_home(tmp_path, fake):
     server, _ = start(tmp_path)
     staging = tmp_path / "staging"
     (staging / "run1").mkdir(parents=True)
+    (staging / "run1" / "in.txt").write_text("input")
     (staging / "escape").symlink_to("/etc")
     (staging / "nested").mkdir()
     (staging / "nested" / "link").symlink_to(staging / "run1")
-    ok = call(server, ["run", "--network", "none", "-v", f"{staging}/run1:/w", IMAGE])[1]
+    ok = call(server, ["run", "--network", "none", "-v", f"{staging}/run1:/w", IMAGE, "write-result"])[1]
     assert not ok["denied"] and ok["returncode"] == 0
+    spec = [a for a in [c for c in docker_calls(fake) if c[:1] == ["run"]][0] if a.endswith(":/w")][0]
+    assert spec.startswith(str(tmp_path / "custody")) and str(staging) not in spec   # never the API-controlled path
+    assert (staging / "run1" / "result.txt").read_text() == "from the sandbox"
     for source in (f"{staging}/escape", f"{staging}/nested/link", f"{staging}/missing", "/etc", str(staging)):
         refused = call(server, ["run", "--network", "none", "-v", f"{source}:/w", IMAGE])[1]
         assert refused["denied"], source
     assert len([c for c in docker_calls(fake) if c[:1] == ["run"]]) == 1
+    assert list((tmp_path / "custody").iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX paths")
+def test_mounts_are_refused_when_no_custody_root_is_configured(tmp_path, fake):
+    server, executor = start(tmp_path)
+    executor.cfg = worker.WorkerConfig(**{**executor.cfg.__dict__, "custody_root": ""})
+    staging = tmp_path / "staging" / "run1"
+    staging.mkdir(parents=True)
+    refused = call(server, ["run", "--network", "none", "-v", f"{staging}:/w", IMAGE])[1]
+    assert refused["denied"] and "custody" in refused["reason"]
+    assert docker_calls(fake) == []

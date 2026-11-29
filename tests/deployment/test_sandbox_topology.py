@@ -54,11 +54,14 @@ def test_worker_is_isolated_and_least_privilege():
     assert any(str(g).startswith("${DOCKER_GID:?") for g in worker["group_add"])  # no root-group default
 
 
-def test_worker_sees_staging_read_only_and_nothing_else_of_the_host():
+def test_worker_sees_staging_and_a_worker_only_custody_dir_and_nothing_else_of_the_host():
     mounts = _mounts(SERVICES["sandbox-worker"])
-    assert len(mounts) == 2
-    staging = [m for m in mounts if SOCKET not in m][0]
-    assert staging.endswith(":ro")
+    assert len(mounts) == 3
+    custody = [m for m in mounts if "CUSTODY" in m]
+    assert len(custody) == 1
+    assert not any("CUSTODY" in m for name, svc in SERVICES.items() if name != "sandbox-worker" for m in _mounts(svc))
+    assert SERVICES["sandbox-worker"]["user"] == "10001:10001"
+    assert SERVICES["sandbox-worker"]["environment"]["SANDBOX_CUSTODY_ROOT"].startswith("${HOST_SANDBOX_CUSTODY_DIR")
 
 
 def test_link_network_is_internal():
@@ -75,7 +78,7 @@ def test_key_is_a_file_secret_outside_version_control():
 def test_worker_image_ships_only_the_worker_package():
     text = (REPO / "Dockerfile.sandbox-worker").read_text(encoding="utf-8")
     assert "COPY engine/sandbox/" in text and "COPY engine/ " not in text and "COPY api/" not in text
-    assert "USER 10002:10002" in text and "pip install" not in text
+    assert "USER 10001:10001" in text and "pip install" not in text
 
 
 def test_deploy_scripts_provision_and_verify_the_link():

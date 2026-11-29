@@ -77,6 +77,17 @@ if ! chown 10001:10001 "$HOST_SANDBOX_STAGING_DIR" 2>/dev/null; then
   echo "WARN: could not chown $HOST_SANDBOX_STAGING_DIR to 10001:10001 (run as root once: chown 10001:10001 '$HOST_SANDBOX_STAGING_DIR')." >&2
   echo "WARN: continuing — verify-production.sh will fail closed if the API user cannot write there." >&2
 fi
+# Worker-only custody directory (G-33): never mounted into the api container; owned by uid 10001 (the worker), mode 0700.
+HOST_SANDBOX_CUSTODY_DIR="${HOST_SANDBOX_CUSTODY_DIR:-/opt/systemaops/sandbox-custody}"
+export HOST_SANDBOX_CUSTODY_DIR
+case "$HOST_SANDBOX_CUSTODY_DIR" in
+  /*) ;;
+  *) echo "FATAL: HOST_SANDBOX_CUSTODY_DIR must be an absolute host path, got '$HOST_SANDBOX_CUSTODY_DIR'." >&2; exit 1 ;;
+esac
+mkdir -p "$HOST_SANDBOX_CUSTODY_DIR"
+chown 10001:10001 "$HOST_SANDBOX_CUSTODY_DIR" 2>/dev/null || echo "WARN: chown 10001:10001 '$HOST_SANDBOX_CUSTODY_DIR' as root once." >&2
+chmod 0700 "$HOST_SANDBOX_CUSTODY_DIR" 2>/dev/null || true
+
 # Not fatal: a re-run as a non-root user finds the directory already owned by 10001 (chmod then fails, harmlessly).
 chmod 0755 "$HOST_SANDBOX_STAGING_DIR" 2>/dev/null || [ "$(stat -c %a "$HOST_SANDBOX_STAGING_DIR")" = "755" ]
 

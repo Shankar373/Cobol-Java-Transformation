@@ -165,18 +165,25 @@ services:
       dockerfile: Dockerfile.sandbox-worker
     image: systemaops-sandbox-worker:${IMAGE_TAG:-production}
     restart: unless-stopped
+    user: "10001:10001"
     environment:
       SANDBOX_WORKER_SECRET_FILE: /run/secrets/sandbox_worker_key
       # Same-path bind below: the API's host-translated mount sources are
       # directly checkable here (realpath, no symlinks) before the daemon sees them.
       SANDBOX_STAGING_ROOT: ${HOST_SANDBOX_STAGING_DIR:-/opt/systemaops/sandbox-staging}
+      # Worker-only directory (G-33): every bind source is copied here with no-follow descriptors and the
+      # container runs on the copy, so no path the API controls ever reaches the daemon.
+      SANDBOX_CUSTODY_ROOT: ${HOST_SANDBOX_CUSTODY_DIR:-/opt/systemaops/sandbox-custody}
       SANDBOX_MAX_CONCURRENT: ${SANDBOX_MAX_CONCURRENT:-8}
       SANDBOX_MAX_RUN_SECONDS: ${SANDBOX_MAX_RUN_SECONDS:-900}
     expose:
       - "8765"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ${HOST_SANDBOX_STAGING_DIR:-/opt/systemaops/sandbox-staging}:${HOST_SANDBOX_STAGING_DIR:-/opt/systemaops/sandbox-staging}:ro
+      # Same-path binds (the daemon resolves bind sources on the host). The worker runs as uid 10001, the owner of
+      # the staging tree, so it can open every run directory; it copies results back into staging, hence rw.
+      - ${HOST_SANDBOX_STAGING_DIR:-/opt/systemaops/sandbox-staging}:${HOST_SANDBOX_STAGING_DIR:-/opt/systemaops/sandbox-staging}
+      - ${HOST_SANDBOX_CUSTODY_DIR:-/opt/systemaops/sandbox-custody}:${HOST_SANDBOX_CUSTODY_DIR:-/opt/systemaops/sandbox-custody}
     group_add:
       # The group owning the daemon socket (start-production.sh resolves it).
       # No default: a silent fallback to 0 would join the root group.

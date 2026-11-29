@@ -30,6 +30,10 @@ if args[:1] == ["run"]:
     mode = args[-1]
     if mode == "echo-stdin":
         sys.stdout.buffer.write(sys.stdin.buffer.read())
+    elif mode == "write-result":
+        spec = next(a for a in args if a.endswith(":/w"))
+        with open(os.path.join(spec.split(":")[0], "result.txt"), "w") as handle:
+            handle.write("from the sandbox")
     elif mode == "exit7":
         sys.stderr.buffer.write(b"boom\n")
         sys.stderr.flush()
