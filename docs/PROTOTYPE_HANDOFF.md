@@ -67,6 +67,7 @@ Started from the exact head `3328a274eef8674f7e3ed7082a30916f0b9c171a` on `codex
   owner inputs are in `docs/security/IDENTITY_AND_SIGNING_DESIGN.md`.
 * **G-04 re-audited.** The existing PostgreSQL leased-worker is `VsamJobService` only; main runs are still daemon threads. No second
   queue was built; adopting the lease code for main runs is a separate unit that first needs idempotent stages.
+* **Continuation (2026-11-29):** CI repaired (`25a3863`); first live compose run passed 27/27 and two runtimes E2E (exact export of `bb6e493`) after fixing two defects it exposed; G-33 closed by worker custody (`2b7d8ea`); G-01 residual and G-34 evaluated, blocked on owner decisions (`docs/security/WORKER_ISOLATION_OPTIONS.md`); G-04 stage boundaries defined (ADR-0016, no code); G-02/G-03 untouched (no owner inputs). Ledger unit 45. **P2 not complete.**
 * Evidence: 163 sandbox tests plus the deployment, CI-level, shell-contract, container-hardening and phase-4 security suites pass locally;
   generation hashes identical (110); ruff/mypy clean on the new code. No CI run, no four-runtime certification and no live compose smoke test
   exist for `55aa5c4`. Ledger unit 44.

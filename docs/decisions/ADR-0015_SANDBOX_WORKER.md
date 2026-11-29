@@ -83,3 +83,7 @@ mounts that `engine/execution/sandbox_paths.py` places under one staging root. F
   schema or data migration. Upgrade: rebuild images, run `start-production.sh` (generates the key), done.
   Rollback: the previous compose file and image still work (they simply mount the socket again).
 * Development hosts and CI run the engine directly against a local daemon and are unchanged.
+
+## Update 2026-11-29: worker-controlled staging (G-33) and the first live run
+
+The first real `docker compose up` found two defects the fake-docker tests could not: the worker image's uid (10002) could not even traverse the API's `0700` run directories (every mount looked non-existent), and the API image's shim `RUN` step was malformed. Both fixed (worker runs as uid 10001, the staging owner). The bind-source race was then closed by **custody**: mount sources are opened with `O_NOFOLLOW` descriptors, copied into a worker-only directory (`SANDBOX_CUSTODY_ROOT`, never mounted into the API), the container is started on the copy, and writable results are copied back by rename through descriptors. Without a custody root the worker refuses every mount. Alternatives rejected: rename-into-custody (EXDEV across bind mounts, and the API shares the uid so a same-mount custody directory is reachable), `/proc/self/fd` paths (resolved by the daemon in another namespace). Residual and owner-blocked items: `docs/security/WORKER_ISOLATION_OPTIONS.md`.

@@ -29,7 +29,7 @@ does not, and which tests pin each claim. It does **not** say the platform is pr
 |---|---|---|---|
 | T1 | A1 starts a privileged container / mounts `/` / joins the host network to reach host root | Policy refuses `--privileged`, every unknown flag, any network other than `none`, any user other than `10001:10001`, any capability change, any mount outside the staging root; the worker builds the final argv itself | `test_policy.py` (139 cases incl. `--privileged`, `--network host`, `-v /:/host`, `--pid host`, `--device`, `--security-opt` weakening) |
 | T2 | A1 runs an attacker-chosen image (pulled or built) | Repository allowlist, `--pull never`, no `build`/`pull`/`load`/`tag`; image ids only if they resolve to an allowlisted repository | `test_policy.py::test_non_allowlisted_image_is_refused`, `test_other_docker_commands_are_unreachable` |
-| T3 | A1 mounts another host path through a symbolic link in staging | Source must be strictly below the staging root, normalised, `realpath(source) == source`, and exist | `test_policy.py::test_mount_through_a_symlink...`, `test_worker_end_to_end.py::test_mounts_are_checked_against_the_real_filesystem` (Linux) |
+| T3 | A1 mounts another host path through a symbolic link in staging, or swaps a directory for a link between check and use (G-33) | **Worker-controlled staging (`engine/sandbox/custody.py`):** the source is opened component by component with `O_NOFOLLOW` descriptors, copied into a worker-only custody directory (links kept inert, special files refused, size budget), the container runs on the copy, and writable results are copied back by rename through descriptors (a planted link is replaced, never followed). The policy's `realpath`/exists check stays as an early refusal | `test_policy.py::test_mount_through_a_symlink...`, `tests/sandbox/test_custody.py` (13, Linux: symlinked leaf/parent/foreign source, swap during the run, planted link at a result path, special files, budget), `test_worker_end_to_end.py::test_the_daemon_only_ever_sees_a_custody_copy_and_results_come_home` |
 | T4 | A1 stops or removes containers it does not own (the worker itself, other services) | `stop`/`rm`/`inspect` only for a container carrying the `systemaops.sandbox` label, checked by the worker before acting; the label is set by the worker and `--label` from a client is refused | `test_stop_and_rm_only_touch_labelled_containers` |
 | T5 | A2 or any network peer calls the worker | HMAC over method/path/timestamp/nonce/body; skew window 30 s; single-use nonces; unauthenticated requests never reach the policy or Docker; `internal: true` network, no published port | `test_bad_authentication_never_reaches_docker`, `test_replayed_request_is_rejected` |
 | T6 | A peer forges a result (a fake oracle output or build) | Replies are signed over the request nonce and body; the shim rejects an unsigned or wrongly signed reply with exit 125 | `test_shim_fails_closed[wrong_secret]` |
@@ -44,11 +44,7 @@ does not, and which tests pin each claim. It does **not** say the platform is pr
    standard-library HTTP server, or the pinned CLI), they have the socket. The surface is one endpoint with a closed
    grammar, no shell and no `eval`, a read-only root, no capabilities and no outbound network; that is risk
    reduction. Removing it needs rootless Docker, a remote sandbox host or a user-namespace runtime (owner decision).
-2. **Bind-source race (G-33).** The policy checks that the source has no symbolic link and exists; the daemon opens it
-   a moment later. A1 owns the staging directory and could swap a directory for a link between the two. A sandbox
-   container (non-root, no capabilities) could then see whatever host path that link targets that uid 10001 can read
-   or write. Closing it needs worker-created staging or a daemon-side mount that does not follow links. Until then
-   this is an accepted residual, narrower than the removed socket but real.
+2. **Bind-source race (G-33): closed by worker custody** (see T3). What remains: a program's writable results are copied back, so a compromised API that is *also* able to win a rename race inside its own result directory only affects its own files; copy cost and the 2 GiB / 100k-file custody budget are the price. Custody is Linux-only (`dir_fd`).
 3. **A compromised API can still use the capability it legitimately has**: run allowlisted images against staged
    directories, read other runs' staging data, and submit as many policy-conforming runs as the gate allows. There
    is no per-run authorization binding between a request and an application.
@@ -60,10 +56,7 @@ does not, and which tests pin each claim. It does **not** say the platform is pr
 6. **Allowlist is by repository name.** The engine still pins digests per lane (oracle digest, build identity, runtime
    digest); the worker does not re-verify them. An operator who tags a hostile image `gnucobol-ocesql:latest` on the
    host defeats it (A5, out of scope).
-7. **Not exercised against a live daemon in this change.** The policy, protocol, worker and shim are tested with a fake
-   `docker`; the compose topology is tested at source level and `verify-production.sh` carries the live checks, but
-   a full `docker compose up` smoke test of the new topology has not been run (Docker was not running on the
-   development host). CI's Docker lane exercises the adapters on a local daemon, not through the worker.
+7. **Validation status.** Live validation 2026-11-29 on the exact export of `bb6e493` (WSL Ubuntu 24.04, Docker 29.8.2, production compose, edge on 127.0.0.1:8443, self-signed TLS trusted by path): `verify-production.sh` **VERIFY: OK, 27 of 27 PASS** (api and worker healthy, api has no socket mount and no socket, a privileged request and a host-root mount refused by the worker, a conforming run works, custody directory not mounted in the api); `staging_e2e.py` **E2E: OK for spring_boot and quarkus** (modernize, VERIFIED, approve, download) through the worker. CI on the exact head is recorded in the ledger. The worker's own compromise (root-equivalence), the unencrypted channel and the shared key remain (G-01, G-34); options and the owner decisions that block them: `WORKER_ISOLATION_OPTIONS.md`.
 
 ## Verification checklist for an operator (after deploy)
 
