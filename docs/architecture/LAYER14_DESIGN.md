@@ -1,6 +1,8 @@
 # Layer 14 design: Control plane, API, UI and deployment
 
-Status: **audit complete (2026-11-26): L14-P1, L14-P2, L14-P3 done.** From Layer 12/13 (audited, `5345c1c`). Deterministic, open source only, no LLM.
+Status: **audit complete (2026-11-26): L14-P1, L14-P2, L14-P3 done. Certified: fast CI 45813986486, supply chain 45813986597,
+corpus certification (four runtimes) 45813986544, all green on `3c41a97` (code commits `78f4643` + `3c41a97`; the docs commit
+follows); the 110 generation hashes identical.** From Layer 12/13 (audited, `5345c1c`). Deterministic, open source only, no LLM.
 Scope: `api/**`, `enterprise/{db,jobs,quotas,contracts}.py`, `deployment/**`, `frontend/**` (limits recorded in §6).
 
 ## 1. Audit so far

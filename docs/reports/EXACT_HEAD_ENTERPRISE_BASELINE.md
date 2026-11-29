@@ -96,3 +96,62 @@ refusal test), `test_modernization_p0` (2), `test_copybook_integration_m7` (2: a
 
 No IBM runtime evidence; equivalence is GnuCOBOL 3.1.2 on recorded inputs. Quarkus and Micronaut are command mode only; Jakarta EE is not
 certified; REST/HTTP behaviour is not verified. Production readiness is NOT READY (G-01 to G-05).
+
+## 5. Release-confidence validation of the branch head (2026-11-29)
+
+Branch `codex/enterprise-phases-continuation`, validated **code head `bd00465`** (parent `47ec19e`, both on top of `76b496e`).
+Both commits were pushed in one event, so every workflow below ran on that exact SHA; `bd00465` carries `[certify]` and `[full]` in
+its message, which is what triggers certification and the full integration lane on a push. Nothing was merged into `main`.
+
+Run links: `https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/<id>`.
+
+| Workflow | Run | Result | Jobs |
+|---|---|---|---|
+| SystemaOps CI (level A) | [46248655829](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/46248655829) | **success** (2m09s) | 10/10: Python lint, Python type check, capability truth gate (Linux + Windows), fast backend regression (transformation / discovery+evidence+tools / control-plane service), frontend (Linux + Windows), generation hashes |
+| Supply chain | [46248655886](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/46248655886) | **success** (1m12s) | Python audit + SBOM, frontend audit + SBOM, release dependency manifest succeeded; `Image + Java dependency scan (Trivy, report-only)` skipped by design - it runs only on a schedule, a manual dispatch or a release tag (`supply-chain.yml:194`), and gates nothing |
+| Full integration validation (level B, `[full]`) | [46248655949](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/46248655949) | **success** (15m11s) | 10/10: coverage floor, backend hermetic (Linux), backend hermetic (Windows), Docker shards 1-6, Docker lane completeness |
+| Corpus certification, four runtimes (`[certify]`) | [46248655921](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/46248655921) | **success** (16m25s) | 5/5: certify plain_java, spring_boot, quarkus, micronaut, certification summary (exact run) |
+
+### Counts observed in those runs (read from the logs, none estimated)
+
+| Lane | Result |
+|---|---|
+| Capability truth gate (Linux and Windows) | 1,426 passed, 89 skipped, 3 deselected |
+| Fast backend: transformation | 2,464 passed, 52 skipped, 8 xfailed |
+| Fast backend: discovery, evidence, tools | 1,375 passed, 5 skipped |
+| Fast backend: control-plane service | 8 passed |
+| Frontend (Linux and Windows) | 25 test files, 226 tests passed; TypeScript and production build in the same job |
+| Hermetic suite, Linux (level B) | 10,399 passed, 680 skipped, 8 xfailed (5m27s); the same suite under coverage: 10,399 passed, coverage report **TOTAL 91 %** (34,024 statements, floor 88 %) |
+| Hermetic suite, Windows (level B) | 10,391 passed, 688 skipped, 8 xfailed (10m57s) |
+| Docker lane (6 shards) | 1,389 + 2,024 + 2,137 + 1,760 + 1,813 + 1,944 = **11,067 passed**, 12 skipped, 8 xfailed; the completeness job proves `6/6 shard reports, 11087 test cases executed, 11087 collected` (every required proof ran, no test dropped) |
+| Generation hashes | `identical: 55 apps x 2 runtimes = 110 builds (92 generated, 18 refused)` |
+| Certification, each runtime | `55 apps {'None': 9, 'UNAVAILABLE': 1, 'VERIFIED': 45}; independent AGREE 45/45; CERTIFIED` - identical on plain_java, spring_boot, quarkus and micronaut; summary job: `certified=True toolchain_provenance_complete=True` |
+
+### What this validation found and changed
+
+* Two tests were stale at `76b496e` and are executed only by the full integration lane, so no push of this branch had run them
+  (G-30 in the gap register): reconciled in `47ec19e`, no assertion removed, relaxed or skipped.
+* Checkpoints sealed without `SYSTEMAOPS_STORE_KEY` were refused as soon as the key was configured; the migration added in `bd00465`
+  re-keys them offline, refusing anything it cannot verify and restoring the original bytes on failure (G-31, runbook procedure).
+* Neither change touches generation, verdict or oracle code: the 110 generation hashes are byte-identical, and certification reports the
+  same 45/55 x 4 runtimes as the accepted evidence.
+
+### Local runs on this machine (independent of CI)
+
+| Check | Result |
+|---|---|
+| Hermetic suite, Windows (whole `tests` tree) | **10,381 passed, 698 skipped, 8 xfailed** in 27m27s, 0 failed (the pre-fix run of this branch reported 10,375 passed / 1 failed / 698 skipped: the stale VSAM API test, plus the reconciled `test_ci_levels` cases) |
+| Hermetic suite on Linux (WSL, Ubuntu 24.04, JDK 21 on `PATH`) | **10,399 passed, 680 skipped, 8 xfailed** in 18m20s, exit 0 - the same counts CI's Linux lane reported. Before the two test fixes the same run failed 19 tests (18 `FileNotFoundError: 'javac'` from the missing JDK in WSL, 1 the stale VSAM API test) |
+| Symlink refusal, directory links, checkpoint integrity (WSL) | 102 passed, 4 skipped (the Windows-only junction cases) |
+| `test_remote_git_http`, `test_safe_extract`, `test_github_ingest`, `test_upload_hostile_paths`, `test_l9_generation_record`, `test_candidate_generation_binding` (WSL) | 159 passed |
+| Checkpoint seal migration tests | 21 passed |
+| `python tools/generation_hashes.py --check docs/audits/generation_hashes.json` | `identical: 55 apps x 2 runtimes = 110 builds (92 generated, 18 refused)` |
+| `python -m ruff check .` | All checks passed |
+| `python tools/mypy_gate.py --check` | type check clean against the baseline (208 known errors) |
+| `python tools/dependency_map.py --check` | exit 0 (current) |
+| Docker oracle/candidate lanes | not run locally (no Docker daemon on this machine) - CI only |
+
+**The documentation commit.** This section is committed in a documentation-only commit tagged `[full]` and `[certify]`, so level B and
+the four-runtime certification run again on the exact head it ships at (code identical to `bd00465`). Those run IDs and counts are
+recorded in the follow-up documentation-only commit, which is not tagged and therefore does not re-trigger them; its own level A and
+supply-chain runs are read at the branch head.

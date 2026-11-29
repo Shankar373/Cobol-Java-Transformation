@@ -54,6 +54,58 @@ Evidence for the summary feature (all verified, none estimated):
 
 The old `feat/phase3-coverage` checkout (23 modified + 10 untracked) was discarded on the owner's instruction after its backup was re-verified (`dirty.tar` and `tracked.diff` SHA-256 OK; same 33 paths as the live tree). It is now clean at `d68331f`. The backup is outside the repo, on the audit machine only: `C:/pwv/backup-phase3-dirty-2026-11-12/`. No unique work was lost (see G-18 in `FINAL_GAP_REGISTER.md`).
 
+## 0d. Release-confidence validation of the branch head (2026-11-29)
+
+Validated **code head `bd00465`** (parent `47ec19e`, both on top of `76b496e`) on branch `codex/enterprise-phases-continuation`. Both
+commits were pushed in one event, so every workflow ran on that exact SHA; `bd00465` carries `[certify]` and `[full]` in its message,
+which is what triggers corpus certification and the full integration lane on a push. Nothing was merged into `main`. Full tables
+(job-by-job counts, read from the logs, none estimated): [reports/EXACT_HEAD_ENTERPRISE_BASELINE.md](reports/EXACT_HEAD_ENTERPRISE_BASELINE.md)
+section 5.
+
+| Workflow | Run | Result |
+|---|---|---|
+| SystemaOps CI (level A) | [46248655829](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/46248655829) | success, 10/10 jobs |
+| Supply chain (SBOM + scanning) | [46248655886](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/46248655886) | success (the report-only Trivy image scan runs only on a schedule, a dispatch or a release tag, so it is skipped on push by design; the gating Python and frontend audits ran) |
+| Full integration validation (level B) | [46248655949](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/46248655949) | success, 10/10 jobs |
+| Corpus certification, four runtimes | [46248655921](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/46248655921) | success, 5/5 jobs |
+
+Headline numbers: hermetic Linux **10,399 passed / 680 skipped / 8 xfailed** (the same suite under coverage, TOTAL 91 % against the 88 %
+floor); hermetic Windows **10,391 passed / 688 skipped / 8 xfailed**; Docker lane **11,087 test cases executed = 11,087 collected**
+(11,067 passed over 6 shards, the completeness job proved every required proof ran and no test dropped); capability gate 1,426 passed
+(Linux and Windows); fast backend 2,464 + 1,375 + 8; frontend 226 tests / 25 files on both OSes; generation hashes **identical, 110
+builds**; certification **45 VERIFIED / 9 refused by name / 1 UNAVAILABLE of 55, independent AGREE 45/45, CERTIFIED on each of
+plain_java, spring_boot, quarkus and micronaut**, `certified=True toolchain_provenance_complete=True`.
+
+Two defects of the branch were found by running the complete suite and fixed before pushing; neither was hidden by weakening a test:
+
+1. `47ec19e` - two tests executed only by the full integration lane were stale at `76b496e` (level A runs neither file): the
+   fast-backend matrix assertion after `3c41a97` added the control-plane service group, and a VSAM-discovery API fixture whose fake
+   service lacked `source_binding`, so the discovery route answered 500. Gap **G-30**.
+2. `bd00465` - checkpoints sealed without `SYSTEMAOPS_STORE_KEY` were refused the moment the key is configured (Stage 1 D4 makes the key
+   mandatory in production), which blocked every pin, materialisation and reuse of such a store. The migration
+   (`enterprise/discovery/checkpoint_migrate.py`, CLI `scripts/migrate_checkpoint_seals.py`) is dry-run by default, verifies the
+   unkeyed seal and every recorded hash of the checkpoint before touching anything, rewrites only `checkpoint.json` atomically with
+   HMAC-bound `seal_upgraded_from` provenance, re-verifies under the key, restores read-only modes, and rolls back to the original bytes
+   on any failure; a store keyed under another key or unverifiable is refused, never repaired. Procedure: `operations/RUNBOOK.md`.
+   Gap **G-31** (residual: offline operator step, not key rotation).
+
+Also executed for this validation, on Linux (WSL, Ubuntu 24.04) because this host is Windows: the git symlink refusal, directory-link and
+checkpoint-integrity tests, **102 passed / 4 skipped** (the Windows-only junction cases), and six related ingestion/extraction suites,
+**159 passed**. Gap **G-32**.
+
+Local runs on this machine, independently of CI: the whole hermetic suite on Windows **10,381 passed, 698 skipped, 8 xfailed** in 27m27s
+(0 failed) and on Linux in WSL **10,399 passed, 680 skipped, 8 xfailed** in 18m20s (exit 0) - the same counts CI's two hermetic lanes
+reported. `ruff check .` clean, `tools/mypy_gate.py --check` clean against the baseline (208 known errors), `tools/dependency_map.py
+--check` current, `tools/generation_hashes.py --check` identical (110 builds).
+
+**What this validation does not establish.** The Docker oracle and candidate lanes, the coverage run and the four-runtime corpus were
+executed only in CI (the local machine has no running Docker daemon); the certification evidence lives in that run's artifacts, not in
+this repository; the Windows-only junction tests have no lane that runs them. This documentation commit is itself tagged `[full]` and
+`[certify]`, so level B and the four-runtime corpus re-run on the exact head this file ships at (code identical to `bd00465`); their
+run IDs and counts are recorded in the follow-up documentation-only commit, which does not re-trigger them in turn - its own level A and
+supply-chain runs are read at the branch head. Section 9 (production readiness: NOT READY) and the open blockers in
+`FINAL_GAP_REGISTER.md` (G-01..G-09, G-13, G-19, G-31 residual) are unchanged by this validation.
+
 ## 1. What this is
 
 A deterministic, rule-based COBOL to Java modernization platform with **no LLM anywhere in the pipeline**. It parses a

@@ -2,6 +2,7 @@
 
 Branch `codex/enterprise-phases-continuation`. Plan: `docs/roadmap/STAGE_1_BLUEPRINT_IMPLEMENTATION_PLAN.md`; decision: `docs/decisions/ADR-0014_APPLICATION_BLUEPRINT.md`.
 Local evidence only; the CI run for these commits is not yet recorded (per the batching rule CI runs the full suites).
+**Update 2026-11-29:** CI for this branch is recorded - see the last bullet below and `docs/reports/EXACT_HEAD_ENTERPRISE_BASELINE.md` §5.
 
 ## Verdict
 
@@ -36,6 +37,9 @@ production-certified: "verified" means checked by the tests and runs listed.
 4. A source ingested before pins existed is pinned on first use (`origin_kind=unpinned`, trust on first use).
 5. Operational: production now **requires** `SYSTEMAOPS_STORE_KEY` (compose file, `.env.production.example`, `/ready` check `checkpoint_seal`).
    An existing production deployment must add the key before upgrading; checkpoints sealed without a key will fail verification once a key is configured.
+   **Update 2026-11-29:** such a store no longer needs re-ingesting - the offline, fail-closed migration
+   `scripts/migrate_checkpoint_seals.py` re-keys it (dry run by default, `--apply` writes; rollback on any failure). Procedure in
+   `docs/operations/RUNBOOK.md`; gap G-31 records the residual limits (not key rotation, nothing automatic).
 
 ## Still open (Stage 1)
 
@@ -43,4 +47,9 @@ production-certified: "verified" means checked by the tests and runs listed.
 * The UI loses the discovery run on reload; the frontend does not list the blueprint as a downloadable artefact.
 * ADR-0012 object storage, queue and worker leases for discovery (discovery runs on a 2-thread pool against local disk).
 * Layer 5/6 identities (`semantic_id`, `ir_id`) are not yet inside the blueprint (they stay in the run's evidence lineage).
-* Symlink refusal tests need a Linux CI run; CI for this branch is not yet recorded.
+* ~~Symlink refusal tests need a Linux CI run; CI for this branch is not yet recorded.~~ **Closed 2026-11-29.**
+  Executed on Linux (WSL, Ubuntu 24.04): `test_git_ingestion.py`,
+  `test_directory_links.py`, `test_checkpoint_integrity.py` 102 passed / 4 skipped (the Windows-only junction cases) and six related
+  ingestion/extraction suites 159 passed; CI for this branch is now recorded (`bd00465`: level A 46248655829, supply chain
+  46248655886, full integration 46248655949 including both hermetic lanes and the six Docker shards, four-runtime certification
+  46248655921 - all success). Gap G-32 keeps the one thing still unexecuted: the Windows-only junction cases.

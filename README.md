@@ -30,7 +30,7 @@ PostgreSQL-target output is not implemented. VSAM is a certified **subset of dat
 library core (`enterprise/ingest/`) but is not wired into the product API or UI; COBOL estate discovery (`enterprise/discovery/`, immutable commit-pinned
 checkpoints, full inventory, dependency graph, completeness gate) is wired into the API and UI and does not start any Java transformation
 ([`docs/discovery/DISCOVERY.md`](docs/discovery/DISCOVERY.md)). The current verified state is in
-[`docs/baseline/`](docs/baseline/README.md). Jakarta EE is not certified, and Quarkus and Micronaut are
+[`docs/baseline/FEATURE_STATUS.md`](docs/baseline/FEATURE_STATUS.md). Jakarta EE is not certified, and Quarkus and Micronaut are
 command mode only. Full list: [Validation summary and what is not proven](#validation-summary-and-what-is-not-proven).
 
 **Where to read next.**
