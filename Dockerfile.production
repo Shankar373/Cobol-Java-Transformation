@@ -30,9 +30,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # sandbox-worker service, which alone holds the socket and enforces
 # engine/sandbox/policy.py. It fails closed (exit 125) when the worker or
 # its key is not configured.
-RUN apt-get update -qq &&     apt-get install -y --no-install-recommends ca-certificates curl &&     rm -rf /var/lib/apt/lists/* &&     printf '#!/bin/sh
-exec /usr/local/bin/python -I /app/engine/sandbox/shim.py "$@"
-' > /usr/local/bin/docker &&     chmod 0755 /usr/local/bin/docker
+RUN apt-get update -qq && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/* && \
+    printf '#!/bin/sh\nexec /usr/local/bin/python -I /app/engine/sandbox/shim.py "$@"\n' > /usr/local/bin/docker && \
+    chmod 0755 /usr/local/bin/docker
 
 # Non-root service user. UID/GID are fixed so host volume permissions
 # (data/, workspaces/) are predictable — see docs/deployment/PRODUCTION.md.

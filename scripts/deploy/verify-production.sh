@@ -86,8 +86,8 @@ WORKER_CONTAINER="$(docker compose -f docker-compose.production.yml --env-file "
 check "sandbox worker healthy"   bash -c "test -n '${WORKER_CONTAINER}' && [ \"\$(docker inspect --format='{{.State.Health.Status}}' '${WORKER_CONTAINER}')\" = healthy ]"
 check "api container has no docker socket mount"   bash -c "test -n '${API_CONTAINER}' && ! docker inspect '${API_CONTAINER}' | grep -q docker.sock"
 check "api container has no docker daemon socket"   bash -c "test -n '${API_CONTAINER}' && ! docker exec '${API_CONTAINER}' test -S /var/run/docker.sock"
-check "worker refuses a privileged request from the api"   bash -c "test -n '${API_CONTAINER}' && ! docker exec '${API_CONTAINER}' docker run --rm --privileged gnucobol-ocesql:latest true"
-check "worker refuses a host-root mount from the api"   bash -c "test -n '${API_CONTAINER}' && ! docker exec '${API_CONTAINER}' docker run --rm --network none -v /:/host gnucobol-ocesql:latest true"
+check "worker refuses a privileged request from the api"   bash -c "test -n '${API_CONTAINER}' && docker exec '${API_CONTAINER}' docker run --rm --privileged gnucobol-ocesql:latest true 2>&1 | grep -q 'sandbox policy refused'"
+check "worker refuses a host-root mount from the api"   bash -c "test -n '${API_CONTAINER}' && docker exec '${API_CONTAINER}' docker run --rm --network none -v /:/host gnucobol-ocesql:latest true 2>&1 | grep -q 'sandbox policy refused'"
 check "worker runs a policy-conforming request from the api"   bash -c "test -n '${API_CONTAINER}' && docker exec '${API_CONTAINER}' docker run --rm --network none gnucobol-ocesql:latest cobc --version"
 
 # --- R8: frontend production routing ----------------------------------------
