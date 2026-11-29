@@ -59,15 +59,15 @@ deployments only. The supported path is the runtime override
 - Egress: the API container has normal egress (it pulls nothing at
   runtime, but uvicorn/pip are not firewalled). Sandbox executions always
   run with `--network none` (engine-enforced).
-- The engine requires `/var/run/docker.sock` inside the API container.
-  This is root-equivalent access to the host daemon: anyone who can write
-  to the API process can start privileged containers. Mitigations
-  applied: read-only root-adjacent mounts where possible,
-  `no-new-privileges`, fixed non-root uid, no published API port, bearer
-  auth on every route except the `/health` and `/ready` probes (plus CORS
-  preflight `OPTIONS`, below). If your policy forbids the socket
-  mount, run the API directly on the Docker host (venv + systemd) instead
-  of in a container — the sandbox flags are unchanged either way.
+- The API container has **no Docker socket and no Docker CLI** (`55aa5c4`, ADR-0015). Its `docker` is a shim that sends
+  HMAC-signed requests to the `sandbox-worker` service, the only holder of the socket, which runs only commands its
+  policy allows and rebuilds itself (no privileged, no host network, mounts only under the staging root, allowlisted
+  images). A compromised API can therefore no longer start a privileged container or mount the host. Residual risk: the
+  worker is root-equivalent if it is itself compromised; see `docs/security/SANDBOX_WORKER_THREAT_MODEL.md`. Not yet
+  validated against a live daemon or in CI (G-35). Other controls unchanged: `no-new-privileges`, fixed non-root uid,
+  no published API port, bearer auth on every route except the `/health` and `/ready` probes (plus CORS preflight
+  `OPTIONS`, below). Hosts that forbid even the worker's socket: rootless Docker or a remote sandbox host behind the
+  worker (owner decision).
 
 ## Container isolation and limits
 

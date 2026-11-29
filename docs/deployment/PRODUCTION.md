@@ -11,7 +11,7 @@ SystemaOps API — uvicorn, 1 worker, non-root (uid 10001)
   ├─→ SQLite: /app/data/control-plane.db (named volume, single-writer)
   ├─→ workspaces: /app/workspaces (named volume: uploads, generated apps)
   ├─→ sandbox staging: /app/sandbox-staging (HOST BIND mount — see below)
-  └─→ host docker via /var/run/docker.sock → sandbox containers
+  └─→ sandbox-worker (signed requests, internal network; the only holder of /var/run/docker.sock) → sandbox containers
         (--network none, --memory/--cpus/--pids-limit, read-only mounts;
          enforced by engine code, NOT by this deployment — do not weaken it)
 ```

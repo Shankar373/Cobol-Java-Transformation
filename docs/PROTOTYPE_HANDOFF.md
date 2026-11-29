@@ -54,6 +54,23 @@ Evidence for the summary feature (all verified, none estimated):
 
 The old `feat/phase3-coverage` checkout (23 modified + 10 untracked) was discarded on the owner's instruction after its backup was re-verified (`dirty.tar` and `tracked.diff` SHA-256 OK; same 33 paths as the live tree). It is now clean at `d68331f`. The backup is outside the repo, on the audit machine only: `C:/pwv/backup-phase3-dirty-2026-11-12/`. No unique work was lost (see G-18 in `FINAL_GAP_REGISTER.md`).
 
+## 0e. Priority 2: production readiness and security hardening, first increment (2026-11-29)
+
+Started from the exact head `3328a274eef8674f7e3ed7082a30916f0b9c171a` on `codex/enterprise-phases-continuation`; code commit `55aa5c4`
+(not pushed, not merged into `main`). **Production readiness: still NOT READY.**
+
+* **G-01 partially closed.** The API container has no Docker socket, socket group or CLI; a policy-bound sandbox worker is the only
+  holder (ADR-0015, `docs/security/SANDBOX_WORKER_THREAT_MODEL.md`, `docs/operations/SANDBOX_WORKER.md`). Open: the worker is itself
+  root-equivalent if compromised, G-33 bind-source race, G-34 unencrypted channel, **G-35 the topology has not run against a live
+  daemon or in CI**.
+* **G-02, G-03 audited, unchanged, and not simulated.** Static role tokens and hash/HMAC seals remain; the integration design and the exact
+  owner inputs are in `docs/security/IDENTITY_AND_SIGNING_DESIGN.md`.
+* **G-04 re-audited.** The existing PostgreSQL leased-worker is `VsamJobService` only; main runs are still daemon threads. No second
+  queue was built; adopting the lease code for main runs is a separate unit that first needs idempotent stages.
+* Evidence: 163 sandbox tests plus the deployment, CI-level, shell-contract, container-hardening and phase-4 security suites pass locally;
+  generation hashes identical (110); ruff/mypy clean on the new code. No CI run, no four-runtime certification and no live compose smoke test
+  exist for `55aa5c4`. Ledger unit 44.
+
 ## 0d. Release-confidence validation of the branch head (2026-11-29)
 
 Validated **code head `bd00465`** (parent `47ec19e`, both on top of `76b496e`) on branch `codex/enterprise-phases-continuation`. Both
@@ -280,7 +297,7 @@ branch). Nothing else in the 22 carries work that is missing from this branch.
 ## 9. Production readiness: NOT READY (reasons)
 
 * Single host, single replica, SQLite, in-process workers: no HA, no horizontal scale (documented in `docs/deployment/PRODUCTION.md`).
-* Sandbox execution needs the Docker socket inside the API container (accepted risk, `docs/security/PRODUCTION_SECURITY.md`).
+* Sandbox execution no longer needs the socket in the API container (`55aa5c4`, ADR-0015) but the new topology is unvalidated live and in CI (G-35), the worker remains root-equivalent if compromised, and rootless/remote daemon isolation is an owner decision.
 * Authentication is one shared bearer token by default; an optional role mode (`CONTROL_PLANE_ROLE_TOKENS`: viewer / operator /
   approver, `api/rbac.py`) exists, but the approver name on an approval is caller-supplied text, not a verified identity, the UI
   has no login, and there is no OIDC (owner decision).

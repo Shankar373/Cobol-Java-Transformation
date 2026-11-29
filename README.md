@@ -23,7 +23,7 @@ or flagged by name; a failed build or an unavailable reference is never counted 
 | Runs on | FastAPI backend + React UI, GnuCOBOL 3.1.2 oracle and Java 21 in Docker; tested on Linux and Windows |
 
 **What it is not.** A prototype for a controlled pilot, **not production-ready** (shared bearer tokens, SQLite, in-process
-jobs, Docker socket mounted in the API container). No IBM runtime evidence, so no IBM equivalence claim; no universal
+jobs; the Docker socket is held by a separate sandbox worker, not the API container, but that topology is not yet validated live or in CI). No IBM runtime evidence, so no IBM equivalence claim; no universal
 COBOL support. CICS, IMS and MQ exist only as simulators and are blocked in the product. Decomposed or
 PostgreSQL-target output is not implemented. VSAM is a certified **subset of dataset migration verified against GnuCOBOL**
 (KSDS, RRDS, ESDS; not IBM VSAM; see `docs/execution/MASTER_EXECUTION_FINAL_REPORT.md`). GitHub ingestion exists as a tested
