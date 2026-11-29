@@ -61,8 +61,17 @@ def test_the_fast_gates_run_the_same_commands_as_before():
 def test_the_fast_backend_groups_are_a_named_subset_of_the_suite():
     groups = FAST["jobs"]["fast-backend"]["strategy"]["matrix"]["include"]
     paths = " ".join(g["paths"] for g in groups).split()
-    assert {"tests/discovery", "tests/evidence", "tests/tools", "tests/transformation"} == set(paths)
-    assert all((REPO / p).is_dir() for p in paths)
+    # Exactly the four named directory groups plus the control-plane service files
+    # the pytest-only capability gate deliberately does not collect (BL-012).
+    # Dropping or adding a group must be an explicit edit here, not drift.
+    directories = {"tests/discovery", "tests/evidence", "tests/tools", "tests/transformation"}
+    files = {
+        "tests/test_layer14_background_gate.py",
+        "tests/test_layer14_readiness_assessment_bound.py",
+    }
+    assert directories | files == set(paths)
+    assert all((REPO / p).is_dir() for p in directories)
+    assert all((REPO / p).is_file() for p in files)
     assert "-W error::pytest.PytestWarning" in _steps_text(FAST["jobs"]["fast-backend"])
 
 

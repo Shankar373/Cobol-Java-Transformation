@@ -97,10 +97,17 @@ def test_the_api_discovery_endpoint_returns_the_assessment(tmp_path, monkeypatch
         def get_application(self, app_id):
             return _App()
 
+        def source_binding(self, app_id):
+            # Stage 1 B2/B3: the route reports what the source is pinned to; this
+            # fixture's source was never ingested, so it is not pinned (empty ids).
+            return {"checkpoint_id": "", "blueprint_id": ""}
+
     monkeypatch.setattr(api_app, "_svc", lambda: _Svc())
     body = TestClient(api_app.app).get("/applications/app-1/discovery")
     assert body.status_code == 200, body.text
-    program = body.json()["cobol_programs"][0]
+    payload = body.json()
+    assert payload["checkpoint_id"] == "" and payload["blueprint_id"] == ""
+    program = payload["cobol_programs"][0]
     assert {f["file"] for f in program["vsam_assessment"]} == {"CUST-FILE", "LEDGER"}
 
 
