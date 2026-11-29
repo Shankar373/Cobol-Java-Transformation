@@ -4,9 +4,16 @@
 #
 #   Internet -> nginx (TLS termination, :443) -> api:8000 (uvicorn, 1 worker)
 #                                                   |
-#                        docker.sock + workspace volume -> sandbox containers
-#                        (--network none, --memory/--cpus/--pids-limit,
-#                         read-only mounts — enforced by engine code)
+#                        signed requests (internal network only)
+#                                                   |
+#                                       sandbox-worker (the ONLY holder of docker.sock;
+#                                        runs only requests engine/sandbox/policy.py allows)
+#                                                   |
+#                        sandbox containers (--network none, --memory/--cpus/--pids-limit,
+#                         non-root, caps dropped; mounts only under the staging root)
+#
+# The API container has NO Docker socket and NO Docker CLI: its `docker` is a
+# shim that forwards to the worker (ADR-0015).
 #
 # Persistent state (named volumes — back these up):
 #   * control-plane-data  -> /app/data        (SQLite control-plane.db)
@@ -73,6 +80,10 @@ services:
       # mounts, tmpfs scratch, no-new-privileges and network isolation.
       SANDBOX_STAGING_DIR: /app/sandbox-staging
       SANDBOX_HOST_STAGING_DIR: ${HOST_SANDBOX_STAGING_DIR:-/opt/systemaops/sandbox-staging}
+      # Where `docker` (the shim) sends sandbox requests and the shared
+      # secret it signs them with. Both required: the shim fails closed.
+      SANDBOX_WORKER_URL: http://sandbox-worker:8765
+      SANDBOX_WORKER_SECRET_FILE: /run/secrets/sandbox_worker_key
     expose:
       - "8000"
     # No direct host port: all ingress goes through nginx (:443).
@@ -91,24 +102,20 @@ services:
       # only, gone on stop. Sandbox staging MUST NOT live on that tmpfs.
       - ${HOST_SANDBOX_STAGING_DIR:-/opt/systemaops/sandbox-staging}:/app/sandbox-staging
       # /app/tmp is a tmpfs (below), not a volume: scratch only, gone on stop.
-      # Sandbox execution: the engine shells out to the host docker CLI,
-      # so the API container needs the daemon socket. Privileged socket
-      # access — risk accepted and mitigated per
-      # docs/security/PRODUCTION_SECURITY.md. If your policy forbids it,
-      # run the API directly on the Docker host instead of in a container.
-      - /var/run/docker.sock:/var/run/docker.sock
-      # Sandbox images must exist on the HOST daemon (built by CI or
-      # scripts/deploy/build-production.sh); they are not inside this image.
-    # The API image runs as non-root uid/gid 10001, but the host daemon
-    # socket is typically srw-rw---- root:<docker-gid>. Without this the
-    # container CANNOT reach the daemon and the COBOL oracle lane fails
-    # closed at EXECUTING_ORACLE ("oracle image identity is not
-    # established"), so the deployed stack can never produce a verdict.
-    # DOCKER_GID must match the group owning /var/run/docker.sock on the
-    # host. No default: a silent fallback to 0 put the API process in the
-    # root group. start-production.sh detects it (stat -c %g) when unset.
+      # Sandbox execution: the engine calls `docker`, which in this image is
+      # a shim that sends signed requests to the sandbox-worker service.
+      # The API container holds NO daemon socket and no socket group
+      # (G-01, ADR-0015). Sandbox images must exist on the HOST daemon
+      # (built by CI or scripts/deploy/build-production.sh).
     group_add:
-      - "${DOCKER_GID:?DOCKER_GID must be the group owning /var/run/docker.sock (stat -c %g /var/run/docker.sock)}"
+      # Group allowed to read the worker link key (see secrets below);
+      # it grants nothing else.
+      - "${SANDBOX_LINK_GID:-10003}"
+    secrets:
+      - sandbox_worker_key
+    depends_on:
+      sandbox-worker:
+        condition: service_healthy
     networks:
       - edge
       - sandbox-calls
@@ -122,8 +129,8 @@ services:
     tmpfs:
       - /app/tmp:rw,noexec,nosuid,size=1g
     read_only: false # must stay writable: SQLite + per-app workspaces live here
-    # Non-root process that only talks to the daemon socket and writes files
-    # it owns: it needs no Linux capability at all.
+    # Non-root process that writes files it owns and calls the worker over
+    # HTTP: it needs no Linux capability at all.
     cap_drop:
       - ALL
     security_opt:
@@ -138,6 +145,57 @@ services:
       timeout: 5s
       start_period: 20s
       retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  sandbox-worker:
+    # The ONLY service with the Docker daemon socket. It accepts signed
+    # requests from the API on the internal sandbox-calls network, checks
+    # each against engine/sandbox/policy.py and runs only the command the
+    # policy rebuilt (no privileged/host-network/foreign mounts/other
+    # images/other docker commands). Root-equivalent if *it* is compromised:
+    # its surface is one authenticated, validated endpoint. See
+    # docs/security/SANDBOX_WORKER_THREAT_MODEL.md for what that does and
+    # does not buy.
+    build:
+      context: .
+      dockerfile: Dockerfile.sandbox-worker
+    image: systemaops-sandbox-worker:${IMAGE_TAG:-production}
+    restart: unless-stopped
+    environment:
+      SANDBOX_WORKER_SECRET_FILE: /run/secrets/sandbox_worker_key
+      # Same-path bind below: the API's host-translated mount sources are
+      # directly checkable here (realpath, no symlinks) before the daemon sees them.
+      SANDBOX_STAGING_ROOT: ${HOST_SANDBOX_STAGING_DIR:-/opt/systemaops/sandbox-staging}
+      SANDBOX_MAX_CONCURRENT: ${SANDBOX_MAX_CONCURRENT:-8}
+      SANDBOX_MAX_RUN_SECONDS: ${SANDBOX_MAX_RUN_SECONDS:-900}
+    expose:
+      - "8765"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${HOST_SANDBOX_STAGING_DIR:-/opt/systemaops/sandbox-staging}:${HOST_SANDBOX_STAGING_DIR:-/opt/systemaops/sandbox-staging}:ro
+    group_add:
+      # The group owning the daemon socket (start-production.sh resolves it).
+      # No default: a silent fallback to 0 would join the root group.
+      - "${DOCKER_GID:?DOCKER_GID must be the group owning /var/run/docker.sock (stat -c %g /var/run/docker.sock)}"
+      - "${SANDBOX_LINK_GID:-10003}"
+    secrets:
+      - sandbox_worker_key
+    networks:
+      - sandbox-calls
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     logging:
       driver: json-file
       options:
@@ -206,8 +264,18 @@ networks:
         - subnet: ${EDGE_SUBNET:-172.30.250.0/24}
   # Separate network object documents that sandbox containers run on the
   # host daemon with --network none (they are NOT attached here).
+  # Internal-only: API <-> sandbox-worker. No route to the internet or the
+  # host network. Sandbox containers themselves run --network none.
   sandbox-calls:
     name: systemaops-sandbox-calls
+    internal: true
+
+secrets:
+  # Shared secret that signs API -> worker requests and worker replies
+  # (HMAC-SHA256). Provisioned by scripts/deploy/start-production.sh; readable
+  # by group SANDBOX_LINK_GID only. Never committed (deployment/secrets/).
+  sandbox_worker_key:
+    file: ${SANDBOX_WORKER_SECRET_PATH:-./deployment/secrets/sandbox-worker.key}
 
 volumes:
   control-plane-data:

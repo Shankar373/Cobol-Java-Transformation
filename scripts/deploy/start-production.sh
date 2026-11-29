@@ -42,6 +42,11 @@ fi
 source ./scripts/deploy/lib-docker-gid.sh
 resolve_docker_gid "$ENV_FILE"
 
+# Shared secret for API <-> sandbox-worker traffic (ADR-0015, G-01): generated once, group-readable only.
+# shellcheck source=scripts/deploy/lib-sandbox-secret.sh
+source ./scripts/deploy/lib-sandbox-secret.sh
+ensure_sandbox_secret
+
 # GnuCOBOL oracle pin (audit V5): the digest of the oracle image being
 # deployed, unless the env file already declares one. The API refuses to
 # start without it and the engine refuses to run any other oracle image.

@@ -185,6 +185,10 @@ jobs:
             # API/service-layer tests need the runtime stack (fastapi), which the
             # pytest-only capability gate deliberately does not install (BL-012).
             paths: tests/test_layer14_background_gate.py tests/test_layer14_readiness_assessment_bound.py
+          - group: sandbox worker
+            # G-01 / ADR-0015: the policy, signed protocol, worker, shim and the compose/Dockerfile isolation pins.
+            # Stdlib + PyYAML only (a fake `docker`), so they run on every push without a daemon.
+            paths: tests/sandbox tests/deployment/test_sandbox_topology.py
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -61,13 +61,15 @@ def test_the_fast_gates_run_the_same_commands_as_before():
 def test_the_fast_backend_groups_are_a_named_subset_of_the_suite():
     groups = FAST["jobs"]["fast-backend"]["strategy"]["matrix"]["include"]
     paths = " ".join(g["paths"] for g in groups).split()
-    # Exactly the four named directory groups plus the control-plane service files
-    # the pytest-only capability gate deliberately does not collect (BL-012).
+    # Exactly the named directory groups plus the control-plane service files
+    # the pytest-only capability gate deliberately does not collect (BL-012), and the
+    # sandbox worker isolation suite (G-01, ADR-0015).
     # Dropping or adding a group must be an explicit edit here, not drift.
-    directories = {"tests/discovery", "tests/evidence", "tests/tools", "tests/transformation"}
+    directories = {"tests/discovery", "tests/evidence", "tests/tools", "tests/transformation", "tests/sandbox"}
     files = {
         "tests/test_layer14_background_gate.py",
         "tests/test_layer14_readiness_assessment_bound.py",
+        "tests/deployment/test_sandbox_topology.py",
     }
     assert directories | files == set(paths)
     assert all((REPO / p).is_dir() for p in directories)

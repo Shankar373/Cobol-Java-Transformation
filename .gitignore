@@ -453,3 +453,5 @@ tests/verification/evidence/
 
 # Versioned schema migrations are source, not database dumps
 !enterprise/migrations/*.sql
+# Sandbox worker link key (ADR-0015): generated per deployment, never committed
+deployment/secrets/

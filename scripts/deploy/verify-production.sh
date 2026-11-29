@@ -81,6 +81,15 @@ check "staging writable as uid 10001" \
 check "host file visible through staging bind" \
   bash -c "echo probe > '${STAGING}/.visibility-probe' && docker run --rm --network none -v '${STAGING}:/probe' 'systemaops-api:${TAG}' cat /probe/.visibility-probe | grep -q probe; rc=\$?; rm -f '${STAGING}/.visibility-probe'; exit \$rc"
 
+# --- G-01: the API holds no Docker daemon access; the sandbox worker is the only path -----
+WORKER_CONTAINER="$(docker compose -f docker-compose.production.yml --env-file "$ENV_FILE" ps -q --all sandbox-worker 2>/dev/null | head -n 1 || true)"
+check "sandbox worker healthy"   bash -c "test -n '${WORKER_CONTAINER}' && [ \"\$(docker inspect --format='{{.State.Health.Status}}' '${WORKER_CONTAINER}')\" = healthy ]"
+check "api container has no docker socket mount"   bash -c "test -n '${API_CONTAINER}' && ! docker inspect '${API_CONTAINER}' | grep -q docker.sock"
+check "api container has no docker daemon socket"   bash -c "test -n '${API_CONTAINER}' && ! docker exec '${API_CONTAINER}' test -S /var/run/docker.sock"
+check "worker refuses a privileged request from the api"   bash -c "test -n '${API_CONTAINER}' && ! docker exec '${API_CONTAINER}' docker run --rm --privileged gnucobol-ocesql:latest true"
+check "worker refuses a host-root mount from the api"   bash -c "test -n '${API_CONTAINER}' && ! docker exec '${API_CONTAINER}' docker run --rm --network none -v /:/host gnucobol-ocesql:latest true"
+check "worker runs a policy-conforming request from the api"   bash -c "test -n '${API_CONTAINER}' && docker exec '${API_CONTAINER}' docker run --rm --network none gnucobol-ocesql:latest cobc --version"
+
 # --- R8: frontend production routing ----------------------------------------
 check "frontend /app/ serves index" \
   bash -c "curl -fsS --max-time 10 'https://127.0.0.1:${PORT}/app/' | grep -q 'id=\"root\"'"
