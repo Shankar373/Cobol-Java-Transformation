@@ -168,10 +168,18 @@ def _seal_errors(meta: _Meta) -> list[str]:
     return []
 
 
-def _consistency_errors(meta: _Meta, dirname: str) -> list[str]:
-    """Self-consistency of the recorded metadata (tamper of checkpoint.json)."""
+def _consistency_errors(
+    meta: _Meta, dirname: str, *, seal_errors: list[str] | None = None
+) -> list[str]:
+    """Self-consistency of the recorded metadata (tamper of checkpoint.json).
 
-    errors: list[str] = _seal_errors(meta)
+    ``seal_errors`` overrides the key-mode seal check with an already
+    established result; only the seal migration uses it, after it has
+    verified the unkeyed seal itself.  ``None`` (every normal caller) keeps
+    the standard check, so no other path can skip it.
+    """
+
+    errors: list[str] = list(_seal_errors(meta)) if seal_errors is None else list(seal_errors)
     if compute_source_digest(meta.files) != meta.source_digest:
         errors.append("recorded file hashes do not match source_digest")
     if make_checkpoint_id(meta.kind, meta.commit, meta.source_digest) != meta.checkpoint_id:
@@ -279,8 +287,10 @@ def _top_level_extras(path: Path, meta: _Meta) -> list[str]:
     return [n + ("/" if (path / n).is_dir() else "") for n in sorted(names) if n not in allowed]
 
 
-def _verify(path: Path, meta: _Meta) -> VerificationReport:
-    errors = _consistency_errors(meta, path.name)
+def _verify(
+    path: Path, meta: _Meta, *, seal_errors: list[str] | None = None
+) -> VerificationReport:
+    errors = _consistency_errors(meta, path.name, seal_errors=seal_errors)
     disk_files: dict[str, Path]
     disk_dirs: set[str]
     extra: set[str]

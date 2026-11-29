@@ -72,6 +72,8 @@ or `COMPLETE`. `ready_for_transformation` is false whenever the status is `INCOM
 6. A reused checkpoint's report takes its provenance from the stored checkpoint, and artefacts are written atomically.
 
 Known and not fixed: unkeyed seals are accepted when `SYSTEMAOPS_STORE_KEY` is unset (set the key in production; unkeyed seals only detect accidental change);
+a store sealed before the key was set is upgraded in place with `python scripts/migrate_checkpoint_seals.py --store <store>` — dry run by default, `--apply`
+after review, and it refuses (leaving bytes untouched) any checkpoint whose unkeyed seal or recorded content does not verify, so unverifiable data is never re-sealed;
 local Git clones have no size watchdog; short (7 to 39 hex) commit pins are accepted for local repositories;
 `192.0.0.8` and `3fff::/20` are treated as public by the SSRF policy.
 
@@ -96,7 +98,7 @@ Runs execute on a two-worker pool and are recorded in `runs/<id>.json`; after a 
 * Datasets, tables, queues, PSBs and CICS resources are linked by name; definitions exist only if the DDL, IDCAMS, MQSC or CSD source is in the upload.
 * Dialects are indicative evidence, not a compiler verdict. No IBM, Micro Focus or GnuCOBOL compile is run.
 * Archives nested in the upload are inventoried and block the gate; they are not expanded.
-* Symlink and junction tests are skipped on this Windows machine (no privilege); they run on Linux CI.
+* Symlink and junction tests are skipped on this Windows machine (no privilege); they were executed on Linux (WSL Ubuntu 24.04, 2026-11-29): `pytest tests/discovery/test_git_ingestion.py tests/discovery/test_directory_links.py tests/discovery/test_checkpoint_integrity.py` → **102 passed, 4 skipped** (the Windows-only NTFS junction cases), 0 failed; `test_remote_git_http.py`, `tests/enterprise/test_safe_extract.py`, `test_github_ingest.py`, `tests/test_upload_hostile_paths.py`, `test_l9_generation_record.py`, `test_candidate_generation_binding.py` → **159 passed**, 0 failed. GitHub CI runs the rest of the suite on Linux.
 * Discovery runs in-process on a thread pool (like the rest of the control plane); there is no external worker queue, retention or quota for checkpoints.
 * The UI lists the report; it has no graph visualisation.
 

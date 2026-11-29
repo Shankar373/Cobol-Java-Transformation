@@ -51,9 +51,15 @@ the counts and the directory list are all bound.
   detects accidental or partial tampering only; an attacker who can write the
   checkpoint can recompute the seal.  The key is never stored in the store.
 
-Enabling a key later makes earlier unkeyed checkpoints fail verification
-(re-ingest to recreate them).  Same input and same key mode give a
-byte-identical ``checkpoint.json``.
+Enabling a key later makes earlier unkeyed checkpoints fail verification.
+Two ways out, in preference order: upgrade them in place with
+``python scripts/migrate_checkpoint_seals.py --store <store>`` (dry run by
+default), which re-seals only a checkpoint whose whole content verified
+against its recorded hashes and refuses anything it cannot prove — see
+``enterprise/discovery/checkpoint_migrate.py``; or re-ingest the application
+to recreate the checkpoint.  Same input and same key mode give a
+byte-identical ``checkpoint.json`` (a migrated one carries the extra
+``seal_upgraded_from`` provenance field).
 """
 
 from __future__ import annotations
