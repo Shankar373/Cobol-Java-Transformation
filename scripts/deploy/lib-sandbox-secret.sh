@@ -19,7 +19,7 @@ ensure_sandbox_secret() {
     ( umask 077; head -c 48 /dev/urandom | base64 | tr -d '\n=' > "$SANDBOX_WORKER_SECRET_PATH" )
     echo "Generated sandbox worker key at $SANDBOX_WORKER_SECRET_PATH"
   fi
-  if [ "$(wc -c < "$SANDBOX_WORKER_SECRET_PATH")" -lt 32 ]; then
+  if [ "$(stat -c %s "$SANDBOX_WORKER_SECRET_PATH")" -lt 32 ]; then
     echo "FATAL: $SANDBOX_WORKER_SECRET_PATH holds fewer than 32 bytes - delete it to regenerate." >&2
     return 1
   fi
