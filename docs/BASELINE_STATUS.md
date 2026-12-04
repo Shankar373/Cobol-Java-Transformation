@@ -117,6 +117,12 @@ has not been done**; run gitleaks or trufflehog over all history before any publ
 ## 9. What this baseline changed
 
 - `api/rbac.py` and `tests/test_rbac.py`: defect A1.
+- `frontend/package-lock.json`: `ws` 8.21.3 to 8.23.1 (dev-only, via `jsdom`) for GHSA-37g9-w4hg-h9qr, a high-severity advisory published after
+  the 2026-11-29 green run. The supply-chain gate correctly failed on it on this branch's first push; after the bump `npm audit` reports 0.
+  Frontend tests (25 files, 226 tests), production build and bundle secret guard pass locally.
+- First push of this branch (`41b8a27`): SystemaOps CI passed; Supply chain failed on the `ws` advisory above; Full integration and Corpus
+  certification each failed on infrastructure (a `curl` 429 downloading the pinned Temurin JDK for the OCESQL image, and a BuildKit
+  containerd ingest-lock error building the Maven image). No Dockerfile was changed for those; re-run results are in the draft PR.
 - Documentation: this file, `docs/HANDOVER.md`, README status corrections, historical banner on the Stage 1 report, four stale path
   fixes, two stale "44/54" figures, and the audit appendices under `docs/audits/baseline-2026-12-04/`.
 - Nothing was deleted. No fixtures, evidence or lockfiles were touched.
