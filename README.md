@@ -6,7 +6,7 @@ SystemaOps does not use an LLM anywhere in analysis, transformation or verificat
 rule-based and reproducible; every claim of behavioural equivalence is backed by a recorded comparison against a
 reference run (the GnuCOBOL oracle); everything it cannot prove fails closed and is reported by name.
 
-> **Current state (2026-12-04): engineering handover baseline, controlled pilot only, NOT production ready.** Canonical status, verified
+> **Current state: GREEN engineering handover baseline, controlled pilot only, NOT production ready.** Canonical status, verified
 > matrix, known defects and owner decisions: [docs/BASELINE_STATUS.md](docs/BASELINE_STATUS.md). How to run and hand over: [docs/HANDOVER.md](docs/HANDOVER.md).
 > Everything verified is GnuCOBOL 3.1.2 evidence, never IBM. Other status documents are dated or historical.
 

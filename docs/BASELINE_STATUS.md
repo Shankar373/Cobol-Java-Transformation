@@ -1,14 +1,16 @@
 # SystemaOps baseline status (canonical)
 
-Audit date: **2026-12-04**. This is the single current-status document; older status reports are historical.
+This is the single current-status document. Older status reports are historical and are labelled or superseded by this file.
 Repository: <https://github.com/Shankar373/Cobol-Java-Transformation>
 
 | | |
 |---|---|
-| Evidence baseline | `codex/enterprise-phases-continuation` @ `0c4f38f6f0ba50c7d103f3f4240088b4a0be7754` (PR #30, draft) |
-| Release branch | `release/green-baseline-2026-12-04` = evidence baseline + the changes listed in "What this baseline changed" |
-| Release-branch CI | Recorded in the draft pull request for the release branch (a file in the commit cannot cite its own SHA). **Until those runs are green on that exact SHA, this branch is not GREEN.** |
-| Verdict | **Engineering handover baseline. Controlled pilot only. NOT production ready.** |
+| Starting candidate | `codex/enterprise-phases-continuation` @ `0c4f38f6f0ba50c7d103f3f4240088b4a0be7754` (PR #30) |
+| Verified code commit | `6572b32625645f15507a64dac0f481041918d519` on the release branch (the candidate plus the changes in section 9) |
+| Later commits | Documentation only. They are checked against the same gates in the draft pull request, which lists the final commit and its runs. |
+| Verdict | **GREEN engineering handover baseline. Controlled pilot only. NOT production ready.** |
+
+"GREEN" means every required workflow concluded `success` on one exact commit (section 2). It does not mean production ready.
 
 ## 1. What the product is
 
@@ -17,31 +19,36 @@ one of four runtimes, compiles and runs the Java candidate and the original COBO
 differentially, seals the evidence, and issues a verdict. Download and approval are gated on a VERIFIED verdict.
 Architecture and code map: `docs/ARCHITECTURE.md`, `docs/HANDOVER.md`.
 
-## 2. Evidence for the baseline commit `0c4f38f`
+## 2. Evidence on the verified commit `6572b32`
 
-All runs below are on the push event for that exact SHA and concluded `success`.
+Every run below is on the push event for that exact SHA and concluded `success`.
 
-| Gate | Run |
-|---|---|
-| SystemaOps CI (lint, type, hermetic Linux and Windows, frontend, capability truth, dependency map, generation hashes, coverage floor 88) | [46275640102](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/46275640102) (PR event: [46292235851](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/46292235851)) |
-| Full integration validation (Docker, GnuCOBOL oracle, 6 backend shards plus completeness proof) | [46275640144](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/46275640144) |
-| Corpus certification, four runtimes | [46275640131](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/46275640131) |
-| Supply chain (pip-audit, npm audit, SBOMs) | [46275640097](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/46275640097) |
+| Workflow | Result | Run |
+|---|---|---|
+| SystemaOps CI: lint, type check, capability-truth (Linux and Windows), dependency map, generation hashes, four fast backend groups, frontend tests/TypeScript/build (Linux and Windows) | success, 11 of 11 jobs | [47306672539](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/47306672539) |
+| Full integration validation: hermetic suite (Linux and Windows), 6 Docker/oracle shards, shard-completeness proof, coverage floor 88 | success, 10 of 10 jobs | [47306672549](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/47306672549) |
+| Corpus certification, four runtimes, plus exact-run aggregation | success, 5 of 5 jobs | [47306672784](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/47306672784) |
+| Supply chain: pip-audit, npm audit, SBOMs, release dependency manifest | success (Trivy skipped, below) | [47306672593](https://github.com/Shankar373/Cobol-Java-Transformation/actions/runs/47306672593) |
 
-Corpus result (committed `certification_summary.json`, independent re-check 45/45): per runtime **45 VERIFIED, 9 refused by name,
-1 UNAVAILABLE (`workload-studentproc`) across 55 applications**, for `plain_java`, `spring_boot`, `quarkus` (command mode) and
-`micronaut` (command mode). The committed summary cites an earlier commit (`801d231`); the exact-SHA record is the CI artifact of run
-46275640131. It was not re-measured locally.
+**Certification, re-measured on this commit** (artifact `exact-run-certification-summary` of the run above; its recorded commit and run id match):
+`certified: true`, no problems, toolchain provenance complete. For each of `plain_java`, `spring_boot`, `quarkus` (command mode) and
+`micronaut` (command mode): **55 applications, 45 VERIFIED, 9 refused by name, 1 UNAVAILABLE** (`workload-studentproc`). The independent
+re-check agrees on all 45 in every runtime and covers exactly the verified set. All four use the same pinned runtime image digest.
 
-**Disclosures.** The Trivy image scan is **report-only and was skipped** in those runs; it is not a blocking security gate.
-Every VERIFIED result is **GnuCOBOL 3.1.2** evidence. Nothing is verified against IBM Enterprise COBOL or z/OS. SQL is
-checked against OCESQL + PostgreSQL, not DB2. Test counts quoted elsewhere were not re-run in this audit.
+**Disclosures.**
+- Trivy (image and Java dependency scan) is report-only and was **skipped**. It is not a blocking security gate.
+- The summary's own `not_proven` list applies: the evidence is self-attested by the workflow's jobs and is not independently signed or tamper-proof;
+  there is no IBM runtime evidence; `jakarta_ee` is not certified.
+- Every VERIFIED result is **GnuCOBOL 3.1.2** evidence. Nothing is verified against IBM Enterprise COBOL or z/OS. SQL is checked against OCESQL and PostgreSQL, not DB2.
+- A first push of the release branch failed three workflows. One was a real, new advisory (fixed, section 9). Two were Docker infrastructure
+  failures (a rate-limited download of the pinned JDK and a BuildKit lock error). Those jobs passed unchanged on the next push, so they are
+  recorded here as transient, but they show the Docker lanes depend on unauthenticated external downloads.
 
 ## 3. Capability matrix (summary)
 
 Labels: VERIFIED, IMPLEMENTED_TESTED, IMPLEMENTED_NOT_RUNTIME_VERIFIED, PARTIAL, UNSUPPORTED, REFUSED_BY_DESIGN, NOT_IMPLEMENTED,
 BLOCKED_EXTERNAL, OWNER_DECISION_REQUIRED, NOT_TESTED. "VERIFIED" here means GnuCOBOL-oracle evidence for a **bounded subset**.
-Row-level detail, files and tests: `docs/audits/baseline-2026-12-04/COBOL_MAINFRAME_MATRIX.md` and `PLATFORM_PIPELINE_MATRIX.md`
+Row-level detail, files and tests: `docs/audits/baseline-audit/COBOL_MAINFRAME_MATRIX.md` and `PLATFORM_PIPELINE_MATRIX.md`
 (static audits; nothing in them was executed by the audit).
 
 | Area | Status |
@@ -116,20 +123,16 @@ has not been done**; run gitleaks or trufflehog over all history before any publ
 
 ## 9. What this baseline changed
 
-- `api/rbac.py` and `tests/test_rbac.py`: defect A1.
-- `frontend/package-lock.json`: `ws` 8.21.3 to 8.23.1 (dev-only, via `jsdom`) for GHSA-37g9-w4hg-h9qr, a high-severity advisory published after
-  the 2026-11-29 green run. The supply-chain gate correctly failed on it on this branch's first push; after the bump `npm audit` reports 0.
-  Frontend tests (25 files, 226 tests), production build and bundle secret guard pass locally.
-- First push of this branch (`41b8a27`): SystemaOps CI passed; Supply chain failed on the `ws` advisory above; Full integration and Corpus
-  certification each failed on infrastructure (a `curl` 429 downloading the pinned Temurin JDK for the OCESQL image, and a BuildKit
-  containerd ingest-lock error building the Maven image). No Dockerfile was changed for those; re-run results are in the draft PR.
-- Documentation: this file, `docs/HANDOVER.md`, README status corrections, historical banner on the Stage 1 report, four stale path
-  fixes, two stale "44/54" figures, and the audit appendices under `docs/audits/baseline-2026-12-04/`.
-- Nothing was deleted. No fixtures, evidence or lockfiles were touched.
+- `api/rbac.py` and `tests/test_rbac.py`: defect A1 (viewer could read VSAM migration reports and datasets).
+- `frontend/package-lock.json`: `ws` 8.21.3 to 8.23.1 (dev-only, through `jsdom`) for GHSA-37g9-w4hg-h9qr, a high-severity advisory published after the
+  starting candidate was verified. The supply-chain gate correctly failed on it; after the bump `npm audit` reports 0.
+- Documentation: this file, `docs/HANDOVER.md`, README status block, historical banner on the Stage 1 report, four stale path fixes, two stale
+  "44/54" figures, and the audit appendices under `docs/audits/baseline-audit/`.
+- Nothing was deleted. No fixtures, evidence or lockfiles other than the one above were touched.
 
 ## 10. Known documentation drift not yet fixed
 
 `docs/SEMANTIC_PROOF_MATRIX.md` contradicts itself on `**`, intrinsics, MERGE/SEARCH/NEXT SENTENCE and alternate keys;
-`docs/baseline/FEATURE_STATUS.md` (2026-11-18) overstates RRDS/variable-ESDS and understates DB2; G-18 and OWNER_DECISIONS #9
+`docs/baseline/FEATURE_STATUS.md` overstates RRDS/variable-ESDS and understates DB2; G-18 and OWNER_DECISIONS #9
 disagree on where the numeric-edited work is held; G-34 has no OWNER_DECISIONS row; the execution ledger has no record of the
-`0c4f38f` runs. Treat those documents as historical until reconciled. Full list: `docs/audits/baseline-2026-12-04/DOCS_AND_CI_GATES.md`.
+runs above. Treat those documents as historical until reconciled. Full list: `docs/audits/baseline-audit/DOCS_AND_CI_GATES.md`.

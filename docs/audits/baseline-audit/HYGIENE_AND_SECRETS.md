@@ -1,6 +1,6 @@
-> **Static audit, 2026-12-04, base `0c4f38f`.** Read-only code/doc inspection; no product tests or Docker were run to produce this file. Labels are conservative. GnuCOBOL 3.1.2 evidence never implies IBM/z/OS equivalence. Findings marked "suspected" are unconfirmed until reproduced by a test.
+> **Static audit, base `0c4f38f`.** Read-only code/doc inspection; no product tests or Docker were run to produce this file. Labels are conservative. GnuCOBOL 3.1.2 evidence never implies IBM/z/OS equivalence. Findings marked "suspected" are unconfirmed until reproduced by a test.
 
-# File-hygiene + secrets audit (read-only) - branch release/green-baseline-2026-12-04, 1535 tracked files, 625 commits
+# File-hygiene + secrets audit (read-only) - branch the release branch, 1535 tracked files, 625 commits
 
 ## 1. Tracked vs local-only
 | Item | Tracked? | Ignore rule | Notes |
@@ -10,7 +10,7 @@
 | `tmp/` | NO | .gitignore:154 `tmp/` | local scratch: build_stage.sh, e2e_stage.sh, redeploy.sh, requirements-win.txt, up_stage.sh, codex-* pytest dirs (permission denied). Local only |
 | `test-artifacts/` | PARTIAL: only `test-artifacts/docker-image-provenance.json` tracked (force-added) | .gitignore:195 | Referenced by ci-full.yml, certification.yml, docker-compose.production.yml, scripts/record_docker_image_provenance.py -> KEEP. Rest (~8 MB junit xml/logs) local only |
 | `data/` (root) | NO (only control-plane.db, 1.8 MB) | `*.db` .gitignore:191 | `data/` dir itself is not ignored, only *.db; other tracked `data/` are fixtures (fixtures/workload-db2/data, tests/data) |
-| `opencode.md` | YES (359 KB) | - | Already carries a HISTORICAL banner (2026-11-12); referenced by ~dozens of docs (ARCHITECTURE, BACKLOG, KNOWN_ISSUES, ...) |
+| `opencode.md` | YES (359 KB) | - | Already carries a HISTORICAL banner ; referenced by ~dozens of docs (ARCHITECTURE, BACKLOG, KNOWN_ISSUES, ...) |
 | `STAGE_1_FINAL_COMPLETION_REPORT.md` | YES (root) | - | Not labeled historical; referenced by docs/execution/MASTER_EXECUTION_FINAL_REPORT.md and NEXT_EXECUTION_STATE.md (the latter points at nonexistent `docs/vsam/STAGE_1_FINAL_COMPLETION_REPORT.md`) |
 | `PROJECT_LICENSE_DECISION.md` | YES (root) | - | Status DECIDED Apache-2.0; LICENSE + NOTICE present. FINAL_MASTER_AUDIT_REPORT.md line 64 records deliberate non-move (7 refs) |
 Other local-only ignored: .venv-audit (via .git/info/exclude), .mypy_cache, .pytest_cache, .ruff_cache, .coverage. Ignore coverage is adequate; no gap found.
@@ -28,7 +28,7 @@ Scripts/tools (basename ref counts outside own file): all referenced by tests/wo
 | `PROJECT_LICENSE_DECISION.md` | 3 doc refs, decision record | KEEP (ADR-like) |
 | `MASTER_IMPLEMENTATION_README.md` | 13 doc refs | KEEP |
 | `test-artifacts/docker-image-provenance.json` | workflows + compose | KEEP |
-| Dated reports with no historical banner in first 15 lines: docs/AUDIT_4_COMMITS.md, CODE_OPTIMIZATION_REPORT.md, TEST_NAMING_AUDIT.md, audits/FULL_AUDIT_2026-11-03.md, audits/ARCHITECTURE_AUDIT_2026-11-01.md, audits/DOCKER_RUNTIME_IMAGE_AUDIT_2026-10-22.md, reports/UNIVERSAL_REQUIREMENTS_AUDIT_2026-10-21.md, reports/PHASE2_E2E_VALIDATION_2026-11-01.md, reports/PHASE3/4/5_*.md, execution/MASTER_EXECUTION_FINAL_REPORT.md, discovery/*_AUDIT.md (heuristic; header scan only) | cross-referenced by BACKLOG/FINAL_GAP_REGISTER/generation hashes context | ARCHIVE_OR_LABEL (banner only; do not delete - evidence) |
+| Dated reports with no historical banner in first 15 lines: docs/AUDIT_4_COMMITS.md, CODE_OPTIMIZATION_REPORT.md, TEST_NAMING_AUDIT.md, audits/FULL_AUDIT_2026-.md, audits/ARCHITECTURE_AUDIT_2026-.md, audits/DOCKER_RUNTIME_IMAGE_AUDIT_2026-.md, reports/UNIVERSAL_REQUIREMENTS_AUDIT_2026-.md, reports/PHASE2_E2E_VALIDATION_2026-.md, reports/PHASE3/4/5_*.md, execution/MASTER_EXECUTION_FINAL_REPORT.md, discovery/*_AUDIT.md (heuristic; header scan only) | cross-referenced by BACKLOG/FINAL_GAP_REGISTER/generation hashes context | ARCHIVE_OR_LABEL (banner only; do not delete - evidence) |
 | "Orphan" md (basename referenced nowhere): ADR-0005_0008..., ADR-0010, 0011, 0012, 0016; architecture/ENTERPRISE_DATA_CONTRACTS, ENTERPRISE_INGESTION_ARCHITECTURE, LAYER11_DESIGN, SCALABILITY_AND_BENCHMARK_PLAN; baseline/KNOWN_LIMITATIONS, REMAINING_WORK; vsam/VSAM_CAPABILITY_MATRIX, VSAM_STREAMING_ARCHITECTURE; evidence/.../samples/*.md | ADRs are never deletable; others lack inbound links | KEEP; recommend linking from docs/README.md index (ADR index missing for 0010-0016) |
 SAFE_TO_DELETE (tracked): none found.
 
