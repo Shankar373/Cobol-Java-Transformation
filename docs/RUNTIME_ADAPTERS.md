@@ -18,7 +18,7 @@ corpus-certification matrix in `.github/workflows/certification.yml`.
 
 | `target_runtime` | Adapter (`engine/transformation/runtime_adapters.py`) | Project | Proof |
 |---|---|---|---|
-| `spring_boot` (default) | `SpringBootRuntimeAdapter` | Spring Boot app, runner calls `RUN_UNIT$ENTRY` | corpus certification, 44/54 VERIFIED |
+| `spring_boot` (default) | `SpringBootRuntimeAdapter` | Spring Boot app, runner calls `RUN_UNIT$ENTRY` | corpus certification, 45/55 VERIFIED (9 refused, 1 unavailable; see docs/BASELINE_STATUS.md) |
 | `plain_java` | `PlainJavaRuntimeAdapter` | dependency-free jar, class `main` | same |
 | `quarkus` | `QuarkusRuntimeAdapter` | `@QuarkusMain` command-mode uber-jar | same |
 | `micronaut` | `MicronautRuntimeAdapter` | `ApplicationContext` command-mode shaded jar | same |

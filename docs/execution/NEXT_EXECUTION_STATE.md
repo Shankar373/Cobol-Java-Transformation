@@ -16,7 +16,7 @@ Updated 2026-11-14.
 
 1. Wait for CI on `ce44b09`. Fix any failure at its root.
 2. Reconcile Stage 1 docs against the merged state: `docs/FINAL_GAP_REGISTER.md` G-28 (RRDS, ESDS and variable files now have a streaming path with GnuCOBOL parity; alternate index structures and ESDS RBA are still not built), `STAGE_1_FINAL_COMPLETION_REPORT.md` limits (synchronous, in-memory) and the PR #28 description. Only claim what the merged tests prove.
-3. Write `docs/vsam/STAGE_1_FINAL_COMPLETION_REPORT.md` equivalent updates and the final report `docs/execution/MASTER_EXECUTION_FINAL_REPORT.md`.
+3. Write the root `STAGE_1_FINAL_COMPLETION_REPORT.md` updates and the final report `docs/execution/MASTER_EXECUTION_FINAL_REPORT.md`.
 4. Phases 1 to 4 and 7: S3-compatible adapter (no local verification possible; MinIO service container in CI), PostgreSQL store, Redis/Celery workers, GitHub ingestion, multipart ZIP, scalable inventory, hardening.
 
 ## Blockers

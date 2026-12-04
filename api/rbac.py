@@ -24,7 +24,8 @@ _APPROVAL_PATH = re.compile(r"^/runs/[^/]+/approval/?$")
 _SAFE_METHODS = frozenset({"GET", "HEAD"})
 #: Converted datasets and their reports are customer data (rejection reasons quote field values): reading either
 #: needs more than the read-only role.
-_DATASET_DOWNLOAD_PATH = re.compile(r"^/applications/[^/]+/vsam/migrations/[^/]+(/download)?/?$")
+#: The live job routes carry no application prefix (api/vsam_routes.py); the prefixed form is kept so both stay covered.
+_DATASET_DOWNLOAD_PATH = re.compile(r"^(/applications/[^/]+)?/vsam/migrations/[^/]+(/download)?/?$")
 
 #: Shortest token accepted for a role (the production floor for the shared token is 32).
 MIN_ROLE_TOKEN_LENGTH = 16

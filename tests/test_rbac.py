@@ -124,3 +124,20 @@ class TestEnforcement:
         assert client.get("/applications", headers=_auth(VIEWER)).status_code == 401
         assert client.post("/applications", json={ "target_runtime": "spring_boot","name": "z", "workload_id": "w"},
                            headers=_auth(ADMIN)).status_code == 201
+
+
+# Regression: the live VSAM job routes are /vsam/migrations/{job_id}[/download] (api/vsam_routes.py), not
+# /applications/{id}/vsam/migrations/...; the dataset rule only matched the latter, so a viewer could read
+# converted customer data and reports that quote field values.
+_LIVE_JOB_ID = "0123456789abcdef0123456789abcdef"
+
+
+@pytest.mark.parametrize("path", [
+    f"/vsam/migrations/{_LIVE_JOB_ID}",
+    f"/vsam/migrations/{_LIVE_JOB_ID}/download",
+    f"/vsam/migrations/{_LIVE_JOB_ID}/",
+])
+def test_live_vsam_job_reads_need_more_than_the_viewer_role(path):
+    assert rbac.required_role("GET", path) == "operator"
+    assert not rbac.allows("viewer", "GET", path)
+    assert rbac.allows("operator", "GET", path)

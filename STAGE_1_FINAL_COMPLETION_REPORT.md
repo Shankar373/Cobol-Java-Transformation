@@ -1,3 +1,6 @@
+> **HISTORICAL (Stage 1, superseded).** Its verdict ("partially complete") predates PR #30 (candidate `0c4f38f`),
+> which contains this work. Current status: `docs/BASELINE_STATUS.md`.
+
 # Stage 1 Final Completion Report: COBOL + VSAM modernization
 
 Branch `stage1/vsam-completion`, PR #28, base `impl/enterprise-platform`. `main` (`b0c1f6b`) was not touched.

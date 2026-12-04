@@ -31,7 +31,7 @@ authorise automatic retry of any stage that has not been shown idempotent by a f
 
 1. **Queue and lease on PostgreSQL, owned by the control plane, not by `VsamJobService`.** Reuse the mechanism already proven in
    `enterprise/db.py` and `enterprise/vsam/jobs.py` (conditional-UPDATE claim, `lease_expires_at`, heartbeat, attempt counter, bounded
-   retries) as a small shared `enterprise/leases.py`. The VSAM service migrates onto it only after the main-run use passes its own tests,
+   retries) as a small shared lease module (not yet written; the existing lease schema is `enterprise/migrations/0002_job_leases`). The VSAM service migrates onto it only after the main-run use passes its own tests,
    so certified VSAM behaviour is not touched.
 2. **The run row stays the source of truth.** Add `lease_owner`, `lease_expires_at`, `attempt`, `max_attempts` in a backward-compatible
    migration with a `.down.sql`; defaults leave existing rows unclaimable. SQLite stays supported for development.
@@ -54,5 +54,5 @@ rows are unchanged. Also: a two-worker race for one lease, a clock-skewed heartb
 
 ## Status
 
-G-04 stays **OPEN**. This ADR changes no code. The next unit is `enterprise/leases.py`, the migration and the failure-injection suite;
+G-04 stays **OPEN**. This ADR changes no code. The next unit is a shared lease module, the migration and the failure-injection suite;
 four-runtime certification must be re-run on that head because the product path changes.

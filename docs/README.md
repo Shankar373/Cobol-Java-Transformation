@@ -1,5 +1,7 @@
 # Documentation index
 
+**Current canonical status: [BASELINE_STATUS.md](BASELINE_STATUS.md). Handover: [HANDOVER.md](HANDOVER.md). Audit appendices: [audits/baseline-2026-12-04/](audits/baseline-2026-12-04/).** The "Current truth" table below pre-dates it; the PHASE5 reports cite the older 44/54 figures and are historical.
+
 Start with the repository [README](../README.md). For the state of the implementation branch
 (`impl/enterprise-platform`): exact verified commit, workflow links, test and certification results, staging
 deployment, limitations, the open-PR audit and owner decisions, read [PROTOTYPE_HANDOFF.md](PROTOTYPE_HANDOFF.md) first.

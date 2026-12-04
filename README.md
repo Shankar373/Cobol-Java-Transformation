@@ -6,6 +6,10 @@ SystemaOps does not use an LLM anywhere in analysis, transformation or verificat
 rule-based and reproducible; every claim of behavioural equivalence is backed by a recorded comparison against a
 reference run (the GnuCOBOL oracle); everything it cannot prove fails closed and is reported by name.
 
+> **Current state (2026-12-04): engineering handover baseline, controlled pilot only, NOT production ready.** Canonical status, verified
+> matrix, known defects and owner decisions: [docs/BASELINE_STATUS.md](docs/BASELINE_STATUS.md). How to run and hand over: [docs/HANDOVER.md](docs/HANDOVER.md).
+> Everything verified is GnuCOBOL 3.1.2 evidence, never IBM. Other status documents are dated or historical.
+
 ## At a glance
 
 **What it does.** You upload a COBOL (and JCL) project as a ZIP. SystemaOps analyses it, converts it to Java with fixed
@@ -23,10 +27,10 @@ or flagged by name; a failed build or an unavailable reference is never counted 
 | Runs on | FastAPI backend + React UI, GnuCOBOL 3.1.2 oracle and Java 21 in Docker; tested on Linux and Windows |
 
 **What it is not.** A prototype for a controlled pilot, **not production-ready** (shared bearer tokens, SQLite, in-process
-jobs; the Docker socket is held by a separate sandbox worker, not the API container, but that topology is not yet validated live or in CI). No IBM runtime evidence, so no IBM equivalence claim; no universal
+jobs; the Docker socket is held by a separate sandbox worker, not the API container, and that topology passed live compose validation 27/27 at `bb6e493` and CI at `0c4f38f`; see docs/BASELINE_STATUS.md). No IBM runtime evidence, so no IBM equivalence claim; no universal
 COBOL support. CICS, IMS and MQ exist only as simulators and are blocked in the product. Decomposed or
 PostgreSQL-target output is not implemented. VSAM is a certified **subset of dataset migration verified against GnuCOBOL**
-(KSDS, RRDS, ESDS; not IBM VSAM; see `docs/execution/MASTER_EXECUTION_FINAL_REPORT.md`). GitHub ingestion exists as a tested
+(KSDS verified against GnuCOBOL; RRDS migration BLOCKED and ESDS RBA refused per G-28; not IBM VSAM; see `docs/execution/MASTER_EXECUTION_FINAL_REPORT.md`). GitHub ingestion exists as a tested
 library core (`enterprise/ingest/`) but is not wired into the product API or UI; COBOL estate discovery (`enterprise/discovery/`, immutable commit-pinned
 checkpoints, full inventory, dependency graph, completeness gate) is wired into the API and UI and does not start any Java transformation
 ([`docs/discovery/DISCOVERY.md`](docs/discovery/DISCOVERY.md)). The current verified state is in

@@ -41,7 +41,7 @@ token; it must not appear in `docker inspect` dumps shared externally
 (use `docker compose config` with values redacted).
 
 **Frontend bundle guard.** `npm run build` in `frontend/` runs
-`scripts/verify-bundle-secrets.mjs` after `vite build` and **fails the
+`frontend/scripts/verify-bundle-secrets.mjs` after `vite build` and **fails the
 build** when `VITE_CONTROL_PLANE_API_TOKEN` is set for that build, or
 when any built asset in `dist/` contains an inlined
 `"VITE_CONTROL_PLANE_API_TOKEN":"<value>"` signature (Vite inlines

@@ -117,7 +117,7 @@ Still open, all fail closed today (no false VERIFIED path known):
   It used to be compared only when the source wrote to it, on the assumption
   that GnuCOBOL runtime messages and JVM diagnostics differ by design; the
   independent re-check of the certified corpus showed identical stderr on
-  both sides for all 44 VERIFIED applications on all four runtimes, so the
+  both sides for all 44 VERIFIED applications (historical figure; the current corpus is 45 VERIFIED, see docs/BASELINE_STATUS.md) on all four runtimes, so the
   exception only hid candidate stack traces and warnings. A run whose
   runtime prints diagnostics the oracle does not is FAILED, not VERIFIED.
 
